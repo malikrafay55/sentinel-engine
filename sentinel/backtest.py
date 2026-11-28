@@ -67,6 +67,8 @@ class Series:
 
 
 class ReplayPaper(Paper):
+    DESK_GUARDS = False
+
     def fund(self, now):
         # The historical settlement feed supplies the schedule and actual timestamps.
         return
