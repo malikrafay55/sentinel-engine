@@ -52,6 +52,8 @@
           <div class="card-head"><h2>Safety Limit</h2></div>
           <div id="risk-gauge" class="risk-gauge"></div>
           <p id="risk-state" class="meta guard-caption">—</p>
+          <p id="period-loss" class="meta guard-caption period-loss"></p>
+          <p id="soft-pause-banner" class="soft-banner" role="status" hidden></p>
         </article>
         <article class="card overview-context">
           <div class="context-macro">
@@ -85,6 +87,11 @@
           <div id="capital-meter" class="capital-meter"></div>
           <div id="capital-labels" class="capital-labels"></div>
           <span id="margin-ratio" class="badge" hidden title="Required maintenance margin divided by current paper equity"></span>
+          <div id="exposure" class="exposure" hidden>
+            <div class="exposure-head"><span>Net exposure</span><span id="exposure-text" class="mono"></span></div>
+            <div id="exposure-bar" class="exposure-bar" aria-hidden="true"><span class="exposure-long"></span><span class="exposure-short"></span></div>
+            <button id="flatten-all" class="button ghost-danger" type="button">Flatten All &amp; Pause</button>
+          </div>
           <div id="open-body" class="position-rows"></div>
         </article>
         <article class="card desk-scorecard">
@@ -202,15 +209,21 @@
               <div class="form-grid">
                 <div class="form-row"><label for="min-score">Minimum Auto Score</label><div class="range-group"><input id="min-score-range" type="range" min="0" max="100" step="1" aria-label="Minimum auto score slider"><input id="min-score" type="number" required min="0" max="100" step="1"></div></div>
                 <div class="form-row"><label for="max-auto">Daily Auto Cap</label><div class="meter-group"><input id="max-auto" type="number" required min="0" max="5" step="1"><div><meter id="auto-meter" min="0" max="5" value="0" aria-label="Auto trades used today"></meter><p id="auto-usage" class="meta mono">—</p></div></div></div>
+                <div class="form-row"><label for="daily-loss-limit">Daily Loss Auto-Pause (%)</label><input id="daily-loss-limit" type="number" required min="0" max="25" step="0.1" aria-describedby="loss-limit-help"></div>
+                <div class="form-row"><label for="weekly-loss-limit">Weekly Loss Auto-Pause (%)</label><input id="weekly-loss-limit" type="number" required min="0" max="50" step="0.1" aria-describedby="loss-limit-help"></div>
+                <div class="form-row"><label for="max-same-direction">Max Same-Direction Crypto Trades (1–3)</label><input id="max-same-direction" type="number" required min="1" max="3" step="1"></div>
               </div>
+              <p id="loss-limit-help" class="meta">Loss limits pause new entries when equity falls that far below its level at 00:00 UTC (daily) or Monday 00:00 UTC (weekly). Exits keep running. 0 turns a limit off. Each limit trips once per period, so resuming keeps you in control until the next period.</p>
               <label class="toggle-row"><input id="gap-chase" class="switch" type="checkbox"><span>Allow automatic trades after a big price gap<small class="amber-text">Allows automatic entries on proposals flagged for a gap of 5% or more.</small></span></label>
               <div class="actions"><button id="save-engine" type="submit" class="button primary" disabled>Save Engine Controls</button><button id="reset-engine" type="button" class="button" disabled>Reset</button></div>
             </fieldset>
           </form>
         </article>
         <article class="card s4">
-          <div class="card-head"><h2>Paper Safety Limits</h2><span class="badge cyan">PAPER ONLY</span></div>
-          <dl class="facts"><div><dt>Starting balance</dt><dd id="guard-start">—</dd></div><div><dt>Down from peak</dt><dd id="guard-dd">—</dd></div><div><dt>Auto-pause limit</dt><dd class="mono">15%</dd></div><div><dt>Safety status</dt><dd id="guard-state">—</dd></div></dl>
+          <div class="card-head"><h2>Engine Risk Guardrails</h2><span class="badge cyan">PAPER ONLY</span></div>
+          <dl class="facts"><div><dt>Starting balance</dt><dd id="guard-start">—</dd></div><div><dt>Down from peak</dt><dd id="guard-dd">—</dd></div><div><dt>Drawdown halt</dt><dd class="mono">15%</dd></div><div><dt>Today's loss</dt><dd id="guard-day" class="mono">—</dd></div><div><dt>This week's loss</dt><dd id="guard-week" class="mono">—</dd></div><div><dt>Safety status</dt><dd id="guard-state">—</dd></div></dl>
+          <button id="settings-flatten" class="button ghost-danger" type="button">Flatten All &amp; Pause</button>
+          <p class="meta">Queues a full close for every open paper trade at the next quote and switches the desk to Paused.</p>
         </article>
         <article class="card s6">
           <div class="card-head"><h2>Default Leverage &amp; Margin Mode</h2></div>

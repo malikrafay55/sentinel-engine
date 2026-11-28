@@ -11,7 +11,7 @@ from pathlib import Path
 from aiohttp import ClientSession, ClientTimeout, web
 
 from .calendar import calendar_status
-from .desk import (Conflict, audit, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
+from .desk import (Conflict, audit, flatten_all, soft_pause, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
                    instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
 from .integrations import (active_symbols, audit_management, credentials_for, edit_integration, get_row, legacy_env,
                            read_secrets, secrets_path, snapshot_integrations, test_connection)
@@ -19,7 +19,8 @@ from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .outcomes import outcome_summary
 from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote
-from .paper import MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, has_active_desk, margin_metrics, records, transaction
+from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, has_active_desk, margin_metrics, period_loss_pct,
+                    records, transaction)
 from .signal_rules import indicator_change, indicator_views, recorded_breakdown
 from .status import snapshot as paper_snapshot, trade_stats
 
@@ -142,6 +143,30 @@ def equity_curve(db, now=None):
     """, (cutoff, cutoff))
 
 
+def portfolio_exposure(db, positions, tape):
+    mids = {(q["symbol"], q["market_type"]): (q["bid"] + q["ask"]) / 2
+            for q in tape.get("crypto", []) if q.get("bid") is not None and q.get("ask") is not None}
+    long_usd = short_usd = 0.0
+    longs = shorts = 0
+    for position in positions:
+        price = mids.get((position["symbol"], position["market_type"]))
+        if price is None and position["market_type"] == "equity_sim":
+            row = db.execute("SELECT price FROM equity_quotes WHERE symbol=? ORDER BY received_ts_ms DESC,id DESC LIMIT 1",
+                             (position["symbol"],)).fetchone()
+            price = row[0] if row else None
+        notional = position["qty"] * (price if price is not None else position["entry_price"])
+        crypto = position["market_type"] in {"spot", "perp"}
+        if position["direction"] == "LONG":
+            long_usd += notional
+            longs += crypto
+        else:
+            short_usd += notional
+            shorts += crypto
+    return {"long_notional_usd": long_usd, "short_notional_usd": short_usd,
+            "net_notional_usd": long_usd - short_usd, "gross_notional_usd": long_usd + short_usd,
+            "open_crypto_longs": longs, "open_crypto_shorts": shorts}
+
+
 def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays=()):
     paper = paper_snapshot(db, signal_limit=0)
     account = {
@@ -220,6 +245,13 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     limits["taker_fee_bps"] = {**limits["taker_fee_bps"], "equity_sim": 0.0}
     dashboard["paper_limits"] = limits
     dashboard["settings"] = settings(db, now)
+    if "daily_loss_limit_pct" in dashboard["settings"]:
+        equity = account["equity_usd"]
+        losses = period_loss_pct(db, now, equity) if equity is not None else {}
+        reason, since = soft_pause(db)
+        account.update(daily_loss_pct=losses.get("daily_loss_pct"), weekly_loss_pct=losses.get("weekly_loss_pct"),
+                       soft_pause_reason=reason, soft_pause_ts_ms=since)
+        dashboard["portfolio_exposure"] = portfolio_exposure(db, dashboard["open_positions"], dashboard["market_tape"])
     if has_leverage:
         account["scorecard"].update(wins=total["wins"], losses=total["losses"])
         limits["maintenance_margin_rate"] = MAINTENANCE_MARGIN_RATE
@@ -287,6 +319,8 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
         db.execute("PRAGMA foreign_keys=ON")
         if action == "manual":
             return submit_manual(db, utc_ms(), payload, quote, limits)
+        if action == "flatten":
+            return flatten_all(db, utc_ms(), payload)
         if action == "journal":
             with transaction(db):
                 return update_journal(db, utc_ms(), ident, payload, audit)
@@ -549,7 +583,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
 
     def action_handler(action, *, management=False):
         async def handle(request):
-            check_loopback(request, require_origin=management or action in {"modify", "manual", "journal"}, require_action=True)
+            check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten"},
+                           require_action=True)
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(reason="application/json required")
             try:
@@ -587,7 +622,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                 return web.json_response({"error": str(error)}, status=400)
             except sqlite3.OperationalError:
                 return web.json_response({"error": "control database temporarily unavailable"}, status=503)
-            return web.json_response(result, status=202 if action == "close" else 201 if action in {"add", "manual"} else 200)
+            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual"} else 200)
         return handle
 
     app = web.Application(client_max_size=8192)
@@ -604,6 +639,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post(r"/api/positions/{id:\d+}/close", action_handler("close"))
     app.router.add_post(r"/api/positions/{id:\d+}/modify", action_handler("modify"))
     app.router.add_post(r"/api/positions/{id:\d+}/journal", action_handler("journal"))
+    app.router.add_post("/api/desk/flatten-all", action_handler("flatten"))
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
     app.router.add_post("/api/integrations", action_handler("add", management=True))

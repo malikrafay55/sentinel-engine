@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 from .bars import load_bars
 from .calendar import guarded_event
-from .desk import approval_sizing, audit, auto_count, equity_sample, persisted_crypto_quote, settings
+from .desk import (apply_soft_breakers, approval_sizing, audit, auto_count, equity_sample, persisted_crypto_quote,
+                   settings)
 from .indicators import atr
 from .integrations import (active_symbols, credentials_for, integration_rows, legacy_env, public_feed, public_session,
                            read_secrets, row_config, sec_identity, secrets_path, webhook_ping)
@@ -697,6 +698,7 @@ class Radar:
             """, (now, now)).fetchall()
             for ident, in expired:
                 audit(self.db, now, "SYSTEM", "PROPOSAL_EXPIRED", "proposal", ident, "Review window expired")
+            apply_soft_breakers(self.db, now, self.paper.account().equity)
             mode = settings(self.db, now)
             approvals = records(self.db, "SELECT * FROM trade_proposals WHERE status='APPROVED' ORDER BY decided_ts_ms,id")
             blocked_event = None

@@ -428,6 +428,59 @@ function renderGauge(account) {
   text("risk-state", halted ? "HALTED" : known ?
     percent(drawdown) + " down · " + percent(Math.max(0, ceiling - drawdown)) + " left before auto-pause" : "Awaiting account data");
   $("risk-state").classList.toggle("rose-text", halted);
+  renderPeriodLoss(account);
+}
+
+const SOFT_REASONS = {DAILY_LOSS_LIMIT:"today's loss reached the daily limit",
+  WEEKLY_LOSS_LIMIT:"this week's loss reached the weekly limit", FLATTEN_ALL:"you asked to flatten all trades"};
+
+function lossLine(loss, limit) {
+  if (!Number.isFinite(limit)) return "—";
+  if (limit === 0) return "Off";
+  return "-" + number(loss ?? 0, 2) + "% of " + number(limit, 1) + "%";
+}
+
+function renderPeriodLoss(account) {
+  const settings = snapshot.settings ?? {};
+  const known = "daily_loss_limit_pct" in settings;
+  text("period-loss", known ? "Daily " + lossLine(account.daily_loss_pct, settings.daily_loss_limit_pct)
+    + "\nWeekly " + lossLine(account.weekly_loss_pct, settings.weekly_loss_limit_pct) : "");
+  const banner = $("soft-pause-banner");
+  const reason = account.soft_pause_reason;
+  banner.hidden = !reason || settings.execution_mode !== "PAUSED";
+  if (!banner.hidden) banner.textContent = "Desk paused at " + stamp(account.soft_pause_ts_ms, true) + " because "
+    + (SOFT_REASONS[reason] ?? lower(reason)) + ". Exits still run. Resume in Settings when you're ready.";
+}
+
+async function flattenAll() {
+  const open = list(snapshot?.open_positions);
+  const count = open.length;
+  const first = "This queues a full close for " + (count === 1 ? "your 1 open paper trade" : "all " + count + " open paper trades")
+    + " at the next available quote and switches the desk to Paused. New entries stay blocked until you resume.";
+  if (!await confirmAction("Flatten all and pause?", first, "Continue", true)) return;
+  if (!await confirmAction("Confirm flatten all", "Close " + (count === 1 ? "1 trade" : count + " trades")
+    + " and pause the desk now? This cannot be undone.", "Flatten All & Pause", true)) return;
+  try {
+    const result = await post("/api/desk/flatten-all", {});
+    notify("Desk paused. " + result.queued_position_ids.length + " close(s) queued"
+      + (result.already_queued_count ? ", " + result.already_queued_count + " already queued." : "."));
+    await refresh();
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function renderExposure(open) {
+  const exposure = snapshot.portfolio_exposure;
+  const box = $("exposure");
+  box.hidden = !open.length || !exposure;
+  if (box.hidden) return;
+  const {long_notional_usd: longs, short_notional_usd: shorts, net_notional_usd: net, gross_notional_usd: gross} = exposure;
+  text("exposure-text", "Long " + usd(longs) + ", short " + usd(shorts) + ", net " + usd(net, true));
+  const [longBar, shortBar] = $("exposure-bar").children;
+  longBar.style.width = (gross > 0 ? 100 * longs / gross : 0) + "%";
+  shortBar.style.width = (gross > 0 ? 100 * shorts / gross : 0) + "%";
+  $("exposure-bar").title = "Long " + usd(longs) + " and short " + usd(shorts) + " at current prices";
 }
 
 function renderScorecard(score) {
@@ -520,6 +573,7 @@ function renderOpen() {
   const ratio = snapshot.account?.margin_ratio_pct;
   $("margin-ratio").hidden = !open.some(position => position.market_type === "perp" && position.leverage > 1);
   globalBadge("margin-ratio", "Margin Ratio " + percent(ratio), ratio >= 80 ? "amber" : "");
+  renderExposure(open);
   const body = $("open-body");
   if (body.contains(document.activeElement)) return;
   body.replaceChildren(...open.map(p => {
@@ -1270,6 +1324,22 @@ function ticketEstimate(p, payload, quote, limits, open, equity) {
     stopBeyondLiquidation: liquidation !== null && sign * (payload.stop_loss - liquidation) <= 0 };
 }
 
+function sameDirectionCount(p, open) {
+  return ["spot","perp"].includes(p?.market_type)
+    ? open.filter(row => ["spot","perp"].includes(row.market_type) && row.direction === p.direction).length : 0;
+}
+
+function sameDirectionBlocked(p, open) {
+  const cap = snapshot.settings?.max_same_direction_crypto;
+  return Number.isFinite(cap) && ["spot","perp"].includes(p?.market_type) && sameDirectionCount(p, open) >= cap;
+}
+
+function sameDirectionMessage(p, open) {
+  const count = sameDirectionCount(p, open);
+  return "You already have " + count + " open " + p?.direction + " crypto trade" + (count === 1 ? "" : "s")
+    + " (limit: " + snapshot.settings?.max_same_direction_crypto + "). Close one or raise the limit in Settings.";
+}
+
 function renderTicket() {
   const manual = manualOrder;
   const manualQuote = manual ? manualTicketQuote() : null;
@@ -1359,6 +1429,7 @@ function renderTicket() {
     [snapshot.account?.halted_ts_ms != null, "Drawdown circuit breaker is latched."],
     [open.some(position => position.symbol === p.symbol), "Open position already exists for symbol."],
     [limits && open.length >= limits.max_open_positions, "Maximum open paper positions reached."],
+    [sameDirectionBlocked(p, open), sameDirectionMessage(p, open)],
     [p.market_type === "equity_sim" && (!equityQuote || equityQuote.market_state === "CLOSED"), "Equity market is closed."],
     [manual && !quote, "Waiting for a fresh quote."],
     [manual && !$("manual-trail").validity.valid, "Trailing Stop must be from 0.25% to 25%."],
@@ -1787,6 +1858,11 @@ function syncEngineInputs() {
   $("min-score-range").value = state.auto_min_score;
   $("max-auto").value = state.auto_max_daily_trades;
   $("gap-chase").checked = state.auto_allow_gap_chase;
+  if ("daily_loss_limit_pct" in state) {
+    $("daily-loss-limit").value = state.daily_loss_limit_pct;
+    $("weekly-loss-limit").value = state.weekly_loss_limit_pct;
+    $("max-same-direction").value = state.max_same_direction_crypto;
+  }
   selected("[data-mode]","mode",draftMode);
 }
 
@@ -2179,6 +2255,10 @@ function renderSettings() {
   const account = snapshot.account;
   text("guard-start",usd(account?.starting_balance_usd));
   text("guard-dd",percent(account?.drawdown_pct));
+  const limits = snapshot.settings ?? {};
+  text("guard-day", lossLine(account?.daily_loss_pct, limits.daily_loss_limit_pct));
+  text("guard-week", lossLine(account?.weekly_loss_pct, limits.weekly_loss_limit_pct));
+  $("settings-flatten").disabled = !list(snapshot.open_positions).length;
   text("guard-state",account?.halted_ts_ms ? "Halted · "+stamp(account.halted_ts_ms)
     : Number.isFinite(account?.drawdown_pct) ? "Monitoring" : "—");
   renderDiagnostics();
@@ -2188,7 +2268,10 @@ function updateEngineDraft() {
   const state = currentSettings();
   if (!state) return;
   engineDirty = draftMode !== state.execution_mode || $("min-score").valueAsNumber !== state.auto_min_score
-    || $("max-auto").valueAsNumber !== state.auto_max_daily_trades || $("gap-chase").checked !== state.auto_allow_gap_chase;
+    || $("max-auto").valueAsNumber !== state.auto_max_daily_trades || $("gap-chase").checked !== state.auto_allow_gap_chase
+    || ("daily_loss_limit_pct" in state && ($("daily-loss-limit").valueAsNumber !== state.daily_loss_limit_pct
+      || $("weekly-loss-limit").valueAsNumber !== state.weekly_loss_limit_pct
+      || $("max-same-direction").valueAsNumber !== state.max_same_direction_crypto));
   renderSettings();
 }
 
@@ -2197,6 +2280,9 @@ async function saveEngine(event) {
   if (!engineDirty || engineBusy || !$("engine-form").reportValidity() || !currentSettings()) return;
   const payload = {execution_mode:draftMode, auto_min_score:$("min-score").valueAsNumber,
     auto_max_daily_trades:$("max-auto").valueAsNumber, auto_allow_gap_chase:$("gap-chase").checked};
+  if ("daily_loss_limit_pct" in currentSettings()) Object.assign(payload, {
+    daily_loss_limit_pct:$("daily-loss-limit").valueAsNumber, weekly_loss_limit_pct:$("weekly-loss-limit").valueAsNumber,
+    max_same_direction_crypto:$("max-same-direction").valueAsNumber});
   if (payload.execution_mode === "AUTO" && currentSettings().execution_mode !== "AUTO") {
     const detail = "Minimum score: " + payload.auto_min_score + "\nDaily auto cap: " + payload.auto_max_daily_trades
       + "\nGap chasing: " + (payload.auto_allow_gap_chase ? "Allowed" : "Blocked");
@@ -2520,6 +2606,8 @@ $("min-score").addEventListener("input",()=>{
   updateEngineDraft();
 });
 $("max-auto").addEventListener("input",updateEngineDraft);
+for (const id of ["daily-loss-limit","weekly-loss-limit","max-same-direction"]) $(id).addEventListener("input",updateEngineDraft);
+for (const id of ["flatten-all","settings-flatten"]) $(id).addEventListener("click",flattenAll);
 $("gap-chase").addEventListener("change",updateEngineDraft);
 $("engine-form").addEventListener("submit",saveEngine);
 $("reset-engine").addEventListener("click",()=>{

@@ -410,3 +410,16 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .review-tag-list label:has(input:disabled) { color:var(--muted); }
 .calibration-switch { flex-wrap:nowrap; overflow-x:auto; max-width:100%; scrollbar-width:none; }
 .calibration-switch button { white-space:nowrap; }
+
+/* Phase 14B risk controls */
+.period-loss { white-space:pre-line; margin-top:4px; }
+.soft-banner { margin:8px 0 0; padding:8px 10px; border-radius:10px; background:#eae09514; color:var(--sand); font-size:12px; line-height:1.4; }
+.exposure { margin-top:10px; display:grid; gap:6px; }
+.exposure-head { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:11px; color:var(--muted); }
+.exposure-head .mono { color:var(--text); }
+.exposure-bar { display:flex; height:6px; border-radius:3px; overflow:hidden; background:#27272f; }
+.exposure-long { background:var(--mint); }
+.exposure-short { background:var(--coral); }
+.button.ghost-danger { background:transparent; border:1px solid #f4717455; color:var(--coral); justify-self:start; }
+.button.ghost-danger:hover:not(:disabled) { background:#f4717414; }
+#settings-flatten { margin-top:10px; }
