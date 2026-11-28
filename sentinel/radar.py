@@ -805,7 +805,9 @@ class Radar:
                 ON r.position_id=p.id AND r.status='CLOSE_REQUESTED'
             WHERE p.status='OPEN' OR r.id IS NOT NULL
         """):
-            quote = self.execution_quote(row["symbol"], row["market_type"], row["venue"], now) if row["status"] == "OPEN" else None
+            # Exits need a live book: the 24h mover last price is up to two minutes old and would be stamped as fresh.
+            quote = (self._resolve_quote(row["symbol"], row["market_type"], row["venue"], now, allow_mover=False)[0]
+                     if row["status"] == "OPEN" else None)
             if row["request_id"] is None:
                 if quote and (row["market_type"] == "equity_sim"
                               or quote is not self.runtime.quotes.get((row["symbol"], row["market_type"]))):
