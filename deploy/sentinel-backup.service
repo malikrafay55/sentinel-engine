@@ -1,0 +1,11 @@
+[Unit]
+Description=Sentinel SQLite online backup
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sentinel-engine
+ExecStart=%h/sentinel-engine/.venv/bin/python -m sentinel --backup
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+TimeoutStartSec=150

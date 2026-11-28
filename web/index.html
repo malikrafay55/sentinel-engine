@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Sentinel Engine · Paper Desk</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
+</head>
+<body data-density="comfortable">
+  <a class="skip" href="#workspace">Skip to workspace</a>
+  <header class="masthead">
+    <div class="topbar shell">
+      <a class="brand" href="#desk"><span class="brand-mark" aria-hidden="true"></span><span>Sentinel</span></a>
+      <nav class="pill-nav" role="tablist" aria-label="Workspaces">
+        <button id="tab-desk" role="tab" aria-selected="true" aria-controls="view-desk" data-tab="desk"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18M10 10v10"/></svg>Desk</button>
+        <button id="tab-proposals" role="tab" aria-selected="false" aria-controls="view-proposals" data-tab="proposals" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>Proposals <span id="nav-pending" class="count">—</span></button>
+        <button id="tab-markets" role="tab" aria-selected="false" aria-controls="view-markets" data-tab="markets" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5M4 19h16M7 15l4-5 4 2 5-6"/></svg>Markets</button>
+        <button id="tab-journal" role="tab" aria-selected="false" aria-controls="view-journal" data-tab="journal" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H7a2 2 0 0 1-2-2V4Zm3 4h7M8 12h7"/></svg>Journal</button>
+        <button id="tab-settings" role="tab" aria-selected="false" aria-controls="view-settings" data-tab="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></svg>Settings</button>
+      </nav>
+      <div class="global-status">
+        <div class="status-capsule" aria-label="Paper desk status">
+          <span id="halt-badge" class="status rose" hidden>Halted</span>
+          <span id="mode-badge" class="status">—</span>
+          <span id="stream-badge" class="status syncing" role="status"><span id="stream-text">Syncing</span></span>
+        </div>
+        <button id="clock" class="clock" type="button" title="Toggle UTC and PKT" aria-label="Toggle display timezone">UTC</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="workspace" class="shell">
+    <section id="view-desk" class="workspace" role="tabpanel" aria-labelledby="tab-desk">
+      <div class="desk-context">
+        <h1>Paper Desk <span id="regime-badge"></span></h1>
+        <div class="head-group">
+          <span id="desk-event" class="badge event-risk" hidden></span>
+          <span id="desk-timestamp" class="snapshot-clock">Waiting for snapshot</span>
+          <button id="new-trade" class="button order-primary" type="button" aria-haspopup="dialog">+ New Trade</button>
+        </div>
+      </div>
+      <div class="desk-grid">
+        <article class="card equity-tile">
+          <div class="card-head"><h2 title="Current paper equity includes gains and losses on open trades">Account Balance</h2><button type="button" class="circle-action" data-jump="journal" aria-label="Open equity journal">›</button></div>
+          <div id="hero-equity" class="hero-value">—</div>
+          <div class="hero-deltas">Net <strong id="hero-pnl">—</strong><span>·</span>24h <strong id="hero-day">—</strong></div>
+        </article>
+        <article class="card drawdown-tile">
+          <div class="card-head"><h2>Safety Limit</h2></div>
+          <div id="risk-gauge" class="risk-gauge"></div>
+          <p id="risk-state" class="meta guard-caption">—</p>
+        </article>
+        <article class="card overview-context">
+          <div class="context-macro">
+            <div class="card-head"><h2 title="Risk-On means markets are more willing to take risk. Risk-Off means caution. Market Closed means the main US stock session is closed.">Market Mood</h2><span id="regime-age" class="meta">—</span></div>
+            <div id="regime-metrics" class="regime-metrics"></div>
+            <p class="meta"><span id="regime-time"></span> <span id="vol-badge"></span></p>
+          </div>
+          <div class="freshness-pane">
+            <h2>Data Freshness</h2>
+            <div id="quote-freshness" class="freshness-list"></div>
+          </div>
+        </article>
+        <article class="card trajectory">
+          <div class="card-head trajectory-head">
+            <div><h2>Equity trajectory</h2><div id="trajectory-value" class="trajectory-value">—</div></div>
+            <div class="head-group">
+              <div class="segment" role="group" aria-label="Equity timeframe"><button type="button" data-range="24H" aria-pressed="true">24H</button><button type="button" data-range="7D" aria-pressed="false">7D</button><button type="button" data-range="ALL" aria-pressed="false">ALL</button></div>
+              <button type="button" class="circle-action" data-jump="journal" aria-label="Open performance journal">›</button>
+            </div>
+          </div>
+          <div id="equity-chart" class="chart"></div>
+          <p id="curve-meta" class="meta"></p>
+        </article>
+        <section id="market-pulse" class="market-pulse" aria-label="Market pulse"></section>
+        <article class="card desk-queue">
+          <div class="card-head"><h2>Trade Ideas Waiting <span id="desk-queue-count" class="count"></span></h2><button id="preview-jump" class="circle-action" type="button" data-jump="proposals" aria-label="Open all proposals">›</button></div>
+          <div id="priority" class="proposal-queue"></div>
+        </article>
+        <article class="card capital">
+          <div class="card-head"><h2>Open Trades &amp; Cash</h2><span id="open-count" class="mini-status"></span></div>
+          <div id="capital-meter" class="capital-meter"></div>
+          <div id="capital-labels" class="capital-labels"></div>
+          <span id="margin-ratio" class="badge" hidden title="Required maintenance margin divided by current paper equity"></span>
+          <div id="open-body" class="position-rows"></div>
+        </article>
+        <article class="card desk-scorecard">
+          <div class="card-head"><h2>Track Record</h2></div>
+          <div id="performance-tiles" class="scorecard-rows"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-proposals" class="workspace" role="tabpanel" aria-labelledby="tab-proposals" hidden>
+      <div class="page-head"><h1>Trade Ideas</h1><button id="configure-indicators" type="button" class="button">Configure Indicators →</button><span id="proposal-count" class="subtle mono">—</span></div>
+      <article class="card">
+        <div class="toolbar">
+          <div class="segment" role="group" aria-label="Proposal status"><button data-proposal-view="PENDING" aria-pressed="true">Waiting for Review <span id="pending-count" class="mono">—</span></button><button data-proposal-view="HISTORY" aria-pressed="false">Past Decisions <span id="history-count" class="mono">—</span></button></div>
+          <label class="search"><span class="sr-only">Search proposals</span><input id="proposal-search" type="search" placeholder="Search symbol or headline" data-search></label>
+          <label class="inline-field">Sort <select id="proposal-sort"><option value="score">Score ↓</option><option value="expiry">Expiring soon</option><option value="newest">Newest</option></select></label>
+        </div>
+        <div class="toolbar filters-row">
+          <div class="chips" role="group" aria-label="Filter proposals"><button data-proposal-filter="all" aria-pressed="true">All</button><button data-proposal-filter="gap" aria-pressed="false">Big Gap</button><button data-proposal-filter="catalyst" aria-pressed="false">News Catalyst</button><button data-proposal-filter="mover" aria-pressed="false">Big Mover</button><button data-proposal-filter="crypto" aria-pressed="false">Crypto</button><button data-proposal-filter="equity" aria-pressed="false">Stocks</button></div>
+          <button type="button" id="bulk-reject" class="button danger" hidden>Reject filtered</button>
+        </div>
+      </article>
+      <div id="proposal-grid" class="proposal-queue full-queue"></div>
+    </section>
+
+    <section id="view-markets" class="workspace" role="tabpanel" aria-labelledby="tab-markets" hidden>
+      <div class="page-head"><h1>Markets</h1><button id="clear-market-filter" class="button" type="button" hidden>Clear symbol filter</button></div>
+      <div class="bento">
+        <article class="card s12">
+          <div class="card-head"><h2>Upcoming Economic Releases</h2></div>
+          <ol class="release-list" id="economic-releases"></ol>
+        </article>
+        <article class="card s7">
+          <div class="card-head"><div class="head-group"><h2>Equity &amp; ETF Watchlist</h2><span class="badge amber">DELAYED</span></div><label class="search"><span class="sr-only">Search market symbols</span><input id="equity-search" type="search" placeholder="Search symbols" data-search></label></div>
+          <div class="table-scroll scroll-card"><table aria-label="Equity and ETF watchlist">
+            <thead><tr id="equity-sort"><th><button data-key="symbol">Symbol</button></th><th><button data-key="market_state">Session</button></th><th class="num"><button data-key="price">Price</button></th><th class="num"><button data-key="gap_pct">Gap %</button></th><th class="num"><button data-key="day_change_pct">Day %</button></th><th class="num"><button data-key="age">Age</button></th><th><span class="sr-only">Trade</span></th></tr></thead>
+            <tbody id="equity-body"></tbody>
+          </table></div>
+        </article>
+        <article class="card s5">
+          <div class="card-head"><div class="head-group"><h2>Top Crypto Movers</h2><span class="badge">30-COIN SCAN</span></div><label class="inline-field"><span class="sr-only">Sort movers</span><select id="mover-sort"><option value="day_change_pct">24h move</option><option value="quote_volume">Volume</option></select></label></div>
+          <div class="table-scroll scroll-card"><table aria-label="Crypto movers"><thead><tr><th>Symbol</th><th class="num">Price</th><th class="num">24h %</th><th class="num">Quote volume</th><th><span class="sr-only">Trade</span></th></tr></thead><tbody id="mover-body"></tbody></table></div>
+        </article>
+        <article class="card s7">
+          <div class="card-head"><h2>Best Crypto Buy and Sell Prices</h2><span id="bbo-legend" class="meta">—</span></div>
+          <div class="table-scroll"><table aria-label="Core crypto order book"><thead><tr><th>Symbol</th><th>Market</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">Spread</th><th class="num">Funding</th><th>Freshness</th><th><span class="sr-only">Trade</span></th></tr></thead><tbody id="bbo-body"></tbody></table></div>
+        </article>
+        <article class="card s5">
+          <div class="card-head"><h2>Market Indicators &amp; Commodities</h2><span class="badge amber">DELAYED CONTEXT</span></div>
+          <div class="table-scroll"><table aria-label="Macro and commodities"><thead><tr><th>Symbol</th><th>Class</th><th class="num">Price</th><th class="num">Chg %</th><th>Freshness</th></tr></thead><tbody id="macro-body"></tbody></table></div>
+        </article>
+        <article class="card s12">
+          <div class="card-head"><h2>Market News &amp; Filings</h2><label class="search"><span class="sr-only">Search news</span><input id="news-search" type="search" placeholder="Search headlines"></label></div>
+          <div class="chips" role="group" aria-label="News tags"><button data-news-filter="all" aria-pressed="true">All</button><button data-news-filter="fed" aria-pressed="false">Fed</button><button data-news-filter="oil" aria-pressed="false">Oil</button><button data-news-filter="equities" aria-pressed="false">Equities</button><button data-news-filter="crypto" aria-pressed="false">Crypto</button><button data-news-filter="macro" aria-pressed="false">Macro</button><button data-news-filter="sec" aria-pressed="false">SEC</button></div>
+          <div id="news-list" class="feed-list scroll-card"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-journal" class="workspace" role="tabpanel" aria-labelledby="tab-journal" hidden>
+      <div class="page-head"><h1>Journal</h1></div>
+      <div class="bento">
+        <article class="card s12">
+          <div class="card-head"><h2>Closed Paper Trades</h2></div>
+          <div id="closed-summary" class="summary-strip"></div>
+          <div class="table-scroll scroll-card"><table aria-label="Closed paper trades"><thead><tr><th>Closed</th><th>ID / Symbol</th><th>Side</th><th>Exit</th><th class="num">Entry / Exit</th><th>Leverage</th><th class="num">Fees / Funding</th><th class="num">Net P&amp;L</th></tr></thead><tbody id="closed-body"></tbody></table></div>
+        </article>
+        <article class="card s12">
+          <div class="card-head"><h2>Signal Accuracy (Shadow Tracker)</h2></div>
+          <p class="meta">Compares price moves after ideas were suggested, using sampled prices and the original stop and target. Sparse prices can miss moves. Fees and fills are excluded.</p>
+          <div id="outcome-empty" class="meta">Collecting 24h data…</div>
+          <div id="outcome-table" class="table-scroll scroll-card" hidden><table aria-label="Shadow outcome statistics">
+            <thead><tr><th>Idea type</th><th>Decision</th><th class="num">Observed / ideas</th><th class="num">Target hit</th><th class="num">Stop hit</th><th class="num">Avg 4h move</th><th class="num">Avg best move</th><th class="num">Avg worst move</th></tr></thead>
+            <tbody id="outcome-body"></tbody></table></div>
+        </article>
+        <article class="card s6">
+          <div class="card-head"><h2>Audit Log</h2><span id="audit-count" class="meta mono">—</span></div>
+          <div class="toolbar"><label class="search"><span class="sr-only">Search audit</span><input id="audit-search" type="search" placeholder="Search audit events" data-search></label><label class="inline-field">Actor <select id="audit-actor"><option value="all">All</option><option value="USER">User</option><option value="SYSTEM">System</option></select></label></div>
+          <div id="audit-list" class="feed-list scroll-card"></div>
+        </article>
+        <article class="card s6">
+          <div class="card-head"><h2>Adapter Health</h2><span id="health-summary" class="meta mono">—</span></div>
+          <div id="health-grid" class="health-grid"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="view-settings" class="workspace" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div class="page-head"><h1>Settings</h1></div>
+      <div class="bento">
+        <article class="card s8">
+          <div class="card-head"><h2>Paper Trading Mode</h2><span id="dirty" class="badge" role="status">Waiting for settings</span></div>
+          <form id="engine-form">
+            <fieldset id="engine-fields" disabled>
+              <legend class="sr-only">Paper engine controls</legend>
+              <div class="segment" role="group" aria-label="Execution mode"><button type="button" data-mode="MANUAL" aria-pressed="false">Manual Review</button><button type="button" data-mode="AUTO" aria-pressed="false">Auto-Trade</button><button type="button" data-mode="PAUSED" aria-pressed="false">Paused</button></div>
+              <p id="mode-description" class="meta"></p>
+              <div class="form-grid">
+                <div class="form-row"><label for="min-score">Minimum Auto Score</label><div class="range-group"><input id="min-score-range" type="range" min="0" max="100" step="1" aria-label="Minimum auto score slider"><input id="min-score" type="number" required min="0" max="100" step="1"></div></div>
+                <div class="form-row"><label for="max-auto">Daily Auto Cap</label><div class="meter-group"><input id="max-auto" type="number" required min="0" max="5" step="1"><div><meter id="auto-meter" min="0" max="5" value="0" aria-label="Auto trades used today"></meter><p id="auto-usage" class="meta mono">—</p></div></div></div>
+              </div>
+              <label class="toggle-row"><input id="gap-chase" class="switch" type="checkbox"><span>Allow automatic trades after a big price gap<small class="amber-text">Allows automatic entries on proposals flagged for a gap of 5% or more.</small></span></label>
+              <div class="actions"><button id="save-engine" type="submit" class="button primary" disabled>Save Engine Controls</button><button id="reset-engine" type="button" class="button" disabled>Reset</button></div>
+            </fieldset>
+          </form>
+        </article>
+        <article class="card s4">
+          <div class="card-head"><h2>Paper Safety Limits</h2><span class="badge cyan">PAPER ONLY</span></div>
+          <dl class="facts"><div><dt>Starting balance</dt><dd id="guard-start">—</dd></div><div><dt>Down from peak</dt><dd id="guard-dd">—</dd></div><div><dt>Auto-pause limit</dt><dd class="mono">15%</dd></div><div><dt>Safety status</dt><dd id="guard-state">—</dd></div></dl>
+        </article>
+        <article class="card s6">
+          <div class="card-head"><h2>Default Leverage &amp; Margin Mode</h2></div>
+          <button id="settings-margin" class="button margin-pill" type="button" aria-haspopup="dialog" disabled>Cross · 1x</button>
+          <p class="meta">For perpetual trades you approve yourself. Automatic paper trades and spot or stock tickets use 1x.</p>
+        </article>
+        <article class="card s12" id="integrations-settings">
+          <div class="card-head"><h2>Integrations Manager</h2><button id="integration-add" class="button primary" type="button">+ Add Integration</button></div>
+          <div class="chips" role="group" aria-label="Filter integrations">
+            <button type="button" data-integration-filter="all" aria-pressed="true">All</button>
+            <button type="button" data-integration-filter="news">News &amp; Filings</button>
+            <button type="button" data-integration-filter="alerts">Alerts (Telegram / Webhook)</button>
+            <button type="button" data-integration-filter="ai">AI Headline Filter</button>
+            <button type="button" data-integration-filter="stocks">Stock Watchlist</button>
+            <button type="button" data-integration-filter="muted">Muted Movers</button>
+          </div>
+          <div id="integration-list" class="settings-list"></div>
+        </article>
+        <article class="card s12" id="indicator-settings">
+          <div class="card-head"><h2>Signal Indicators &amp; Rules</h2><button id="indicator-reset" class="button" type="button">Reset to Defaults</button></div>
+          <div id="indicator-list" class="settings-list"></div>
+        </article>
+        <article class="card s6">
+          <div class="card-head"><h2>Desk Preferences</h2><span class="meta">This browser</span></div>
+          <div class="form-grid">
+            <label class="form-row">Display timezone <select id="pref-zone"><option value="UTC">UTC</option><option value="PKT">PKT (UTC+05:00)</option></select></label>
+            <label class="form-row">Layout density <select id="pref-density"><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
+            <label class="form-row">Stale crypto quote (seconds) <input id="pref-stale" type="number" min="1" max="600" step="1"></label>
+          </div>
+          <div class="pref-alerts">
+            <label class="toggle-row"><input id="pref-chime" class="switch" type="checkbox"><span>New proposal chime</span></label>
+            <button id="test-chime" type="button" class="button">Test Chime</button>
+            <label class="toggle-row"><input id="pref-notification" class="switch" type="checkbox"><span>Browser notifications</span></label>
+          </div>
+        </article>
+        <article class="card s6">
+          <div class="card-head"><h2>Data Export &amp; Stream</h2></div>
+          <p class="meta">CSV files contain the rows available in the current snapshot.</p>
+          <div class="actions exports"><button class="button" data-export="closed">Closed trades CSV</button><button class="button" data-export="proposals">Proposal history CSV</button><button class="button" data-export="audit">Audit log CSV</button></div>
+          <dl class="facts"><div><dt>SSE connection</dt><dd id="diag-stream">—</dd></div><div><dt>Last data snapshot</dt><dd id="diag-time" class="mono">—</dd></div><div><dt>Last live push</dt><dd id="diag-push" class="mono">—</dd></div><div><dt>Last live heartbeat</dt><dd id="diag-heartbeat" class="mono">—</dd></div><div><dt>Reconnects</dt><dd id="diag-reconnects">0</dd></div><div><dt>Last radar scan</dt><dd id="diag-scan" class="mono">—</dd></div><div><dt>Current ETag</dt><dd id="diag-etag" class="mono">—</dd></div></dl>
+          <button class="button" id="force-sync" type="button">Force Revalidate</button>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="order-ticket" class="ticket-drawer" aria-labelledby="ticket-title">
+    <div class="drawer-head">
+      <div><div class="meta" id="ticket-meta">Order ticket</div><h2 id="ticket-title"></h2></div>
+      <div class="actions"><button id="ticket-margin" class="button margin-pill" type="button" aria-haspopup="dialog">Cross · 1x ▾</button>
+      <button id="ticket-close" class="button" type="button" aria-label="Close order ticket" autofocus>×</button></div>
+    </div>
+    <div class="drawer-body">
+      <section id="manual-ticket-fields" class="well active-fields" aria-label="Paper order instrument" hidden>
+        <div class="form-grid">
+          <label class="form-row">Symbol <input id="manual-symbol" list="manual-symbols" maxlength="24" placeholder="BTCUSDT or NVDA" spellcheck="false"></label>
+          <datalist id="manual-symbols"></datalist>
+          <label class="form-row">Market <select id="manual-market">
+            <option value="perp">Perpetual</option><option value="spot">Spot</option><option value="equity_sim">Stock / ETF</option>
+          </select></label>
+        </div>
+        <div class="actions">
+          <div class="segment" role="group" aria-label="Trade direction">
+            <button type="button" data-manual-direction="LONG" aria-pressed="true">Long</button>
+            <button type="button" data-manual-direction="SHORT" aria-pressed="false">Short</button>
+          </div>
+          <button id="manual-fetch" class="button" type="button">Fetch Price</button>
+        </div>
+      </section>
+      <div id="ticket-ladder" class="price-ladder well"></div>
+      <p id="ticket-live" class="meta ticket-live"></p>
+      <div id="ticket-story"></div>
+      <div id="ticket-catalyst-badges" class="head-group" hidden></div>
+      <section id="ticket-ai" class="well ticket-indicators" aria-labelledby="ticket-ai-title" hidden>
+        <h3 id="ticket-ai-title">AI Headline Check</h3>
+        <dl class="facts ai-facts">
+          <div><dt>Thesis</dt><dd id="ticket-ai-thesis"></dd></div>
+          <div><dt>Priced-in Risk</dt><dd id="ticket-ai-risk"></dd></div>
+          <div><dt>Materiality Score</dt><dd id="ticket-ai-score"></dd></div>
+        </dl>
+      </section>
+      <div id="ticket-indicators" class="well ticket-indicators" hidden>
+        <strong>Why this idea triggered</strong>
+        <div id="ticket-indicator-points" class="chips"></div>
+      </div>
+      <form id="ticket-form">
+        <div class="segment" role="group" aria-label="Trade sizing mode">
+          <button type="button" data-sizing="RISK_PCT" aria-pressed="true">Size by Risk %</button>
+          <button type="button" data-sizing="MARGIN_USD" aria-pressed="false">Size by Margin $</button>
+        </div>
+        <p id="ticket-sizing-help" class="meta">Trade size is anchored to your Risk % stop loss. Higher leverage lowers the margin locked up.</p>
+        <div class="ticket-fields">
+          <label id="ticket-risk-field">Risk per trade (%)<input id="ticket-risk" type="number" min="0.0001" max="1" step="any" required></label>
+          <label id="ticket-margin-field" hidden>Margin to Commit ($)<input id="ticket-margin-amount" type="number" min="10" step="any" placeholder="500" required disabled></label>
+          <label>Stop Loss (Exit if wrong)<input id="ticket-stop" type="number" min="0.000000000001" max="1000000000000" step="any" required></label>
+          <label>Take Profit (Exit if right)<input id="ticket-target" type="number" min="0.000000000001" max="1000000000000" step="any" required></label>
+        </div>
+        <label id="manual-trail-row" class="ticket-note" hidden>Trailing Stop (%) <input id="manual-trail" type="number" min="0.25" max="25" step="any" placeholder="Optional"></label>
+        <label class="ticket-note">Note (optional) <input id="ticket-note" type="text" maxlength="500" placeholder="Add a note"></label>
+      </form>
+      <div class="well calculator">
+        <h3>Estimated trade size</h3>
+        <dl class="facts">
+          <div><dt id="ticket-power-label">Buying Power (1x)</dt><dd id="ticket-power" class="mono">—</dd></div>
+          <div><dt>Trade Size (Notional)</dt><dd id="ticket-notional" class="mono">—</dd></div>
+          <div><dt>Margin Needed</dt><dd id="ticket-margin-used" class="mono">—</dd></div>
+          <div><dt>Available Margin</dt><dd id="ticket-margin-available" class="mono">—</dd></div>
+          <div><dt>Max Loss at Stop</dt><dd id="ticket-loss" class="mono">—</dd></div>
+          <div><dt>Potential Profit at Target</dt><dd id="ticket-gain" class="mono">—</dd></div>
+          <div><dt title="Simplified paper estimate with 0.5% maintenance margin">Est. Liquidation Price</dt><dd id="ticket-liquidation" class="mono">—</dd></div>
+          <div><dt>Est. Fees (entry + stop)</dt><dd id="ticket-fees" class="mono">—</dd></div>
+          <div><dt>Size Limited By</dt><dd id="ticket-binding">—</dd></div>
+        </dl>
+        <p class="meta">Paper estimate using a 0.5% maintenance margin. Prices, available size, and losses in a gap can differ from this estimate.</p>
+      </div>
+      <p id="ticket-message" class="meta" role="status"></p>
+    </div>
+    <div class="drawer-footer actions">
+      <button id="ticket-reject" type="button" class="button ticket-reject">Reject</button>
+      <button id="ticket-approve" form="ticket-form" type="submit" class="button order-primary">Approve Trade (1x)</button>
+    </div>
+  </dialog>
+  <dialog id="manage-position-drawer" class="ticket-drawer" aria-labelledby="manage-title">
+    <div class="drawer-head">
+      <div><div class="meta">Open paper position</div><h2 id="manage-title">Manage Position</h2></div>
+      <button id="manage-close" class="button" type="button" aria-label="Close position drawer">×</button>
+    </div>
+    <div class="drawer-body">
+      <dl class="facts well active-fields">
+        <div><dt>Executable Price</dt><dd id="manage-price" class="mono">—</dd></div>
+        <div><dt>Unrealized P&amp;L</dt><dd id="manage-pnl" class="mono">—</dd></div>
+        <div><dt>Margin Mode · Leverage</dt><dd id="manage-margin" class="mono">—</dd></div>
+        <div><dt>Est. Liquidation Price</dt><dd id="manage-liq" class="mono">—</dd></div>
+      </dl>
+      <form id="manage-form" class="well active-fields">
+        <h3>Adjust Protection</h3>
+        <div class="form-grid">
+          <label class="form-row">Stop Loss <input id="manage-stop" type="number" min="0.000000000001" max="1000000000000" step="any" required></label>
+          <label class="form-row">Take Profit <input id="manage-target" type="number" min="0.000000000001" max="1000000000000" step="any" required></label>
+        </div>
+        <label class="toggle-row"><input id="manage-trail-on" type="checkbox" class="switch"> Trailing Stop (%)</label>
+        <div id="manage-trail-controls" class="actions" hidden>
+          <label class="form-row"><span class="sr-only">Trailing stop percentage</span><input id="manage-trail" type="number" min="0.25" max="25" step="any" required></label>
+          <div class="segment" role="group" aria-label="Trailing stop presets">
+            <button type="button" data-trail-pct="0.5">0.5%</button><button type="button" data-trail-pct="1">1.0%</button>
+            <button type="button" data-trail-pct="2">2.0%</button>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="manage-breakeven" type="button" class="button">Move Stop to Breakeven</button>
+          <button id="manage-save" class="button order-primary" type="submit">Save Changes</button>
+        </div>
+      </form>
+      <section class="well active-fields" aria-labelledby="manage-slice-title">
+        <h3 id="manage-slice-title">Close All or Part</h3>
+        <div class="segment" role="group" aria-label="Percentage of remaining position">
+          <button type="button" data-close-pct="25" aria-pressed="false">25%</button>
+          <button type="button" data-close-pct="50" aria-pressed="false">50%</button>
+          <button type="button" data-close-pct="75" aria-pressed="false">75%</button>
+          <button type="button" data-close-pct="100" aria-pressed="true">100% (Full)</button>
+        </div>
+        <dl class="facts"><div><dt>Estimated P&amp;L for this slice</dt><dd id="manage-estimate" class="mono">—</dd></div></dl>
+        <button id="manage-slice" class="button danger" type="button">Close Slice</button>
+      </section>
+      <section class="well active-fields" aria-labelledby="manage-history-title">
+        <h3 id="manage-history-title">Prior Partial Closes</h3>
+        <ul id="manage-history" class="trim-history"></ul>
+      </section>
+      <p id="manage-message" class="meta" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="margin-modal" aria-labelledby="margin-title">
+    <form id="margin-form">
+      <div class="card-head"><h2 id="margin-title">Margin Mode</h2><button id="margin-close" class="button" type="button" aria-label="Close margin mode">×</button></div>
+      <fieldset><legend class="sr-only">Choose margin mode</legend>
+        <div class="margin-options">
+          <label><input type="radio" name="margin-mode" value="CROSS" checked> Cross</label>
+          <label><input type="radio" name="margin-mode" value="ISOLATED"> Isolated</label>
+        </div>
+      </fieldset>
+      <p id="margin-explanation" class="well margin-explanation"></p>
+      <label for="margin-leverage">Leverage</label>
+      <div class="margin-step">
+        <button class="button" id="margin-minus" type="button" aria-label="Decrease leverage">−</button>
+        <div><input id="margin-leverage" type="number" min="1" max="100" step="1" required> x</div>
+        <button class="button" id="margin-plus" type="button" aria-label="Increase leverage">+</button>
+      </div>
+      <input id="margin-range" type="range" min="0" max="600" step="1" aria-label="Leverage multiplier">
+      <div class="margin-ticks">
+        <button type="button" data-leverage="1">1x</button><button type="button" data-leverage="3">3x</button>
+        <button type="button" data-leverage="5">5x</button><button type="button" data-leverage="10">10x</button>
+        <button type="button" data-leverage="25">25x</button><button type="button" data-leverage="50">50x</button>
+        <button type="button" data-leverage="100">100x</button>
+      </div>
+      <p id="margin-risk" class="meta amber-text" role="status" hidden></p>
+      <p id="margin-error" class="meta rose-text" role="status" hidden></p>
+      <div class="actions margin-footer">
+        <button id="margin-cancel" class="button" type="button">Cancel</button>
+        <button id="margin-confirm" class="button primary" type="submit">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="integration-dialog" aria-labelledby="integration-title">
+    <form id="integration-form">
+      <div class="card-head"><h2 id="integration-title">Add Integration</h2><button id="integration-close" class="button" type="button" aria-label="Close integration editor">×</button></div>
+      <div class="form-grid">
+        <label id="integration-kind-row" class="form-row">Type
+          <select id="integration-kind">
+            <option value="rss_feed">RSS News Feed</option>
+            <option value="equity_watchlist">Stock Watchlist Symbol</option>
+            <option value="mover_exclude">Mute Crypto Mover</option>
+            <option value="webhook">Custom Alert Webhook</option>
+            <option value="telegram">Telegram</option>
+            <option value="sec_edgar">SEC EDGAR</option>
+            <option value="llm_provider">AI Headline Filter</option>
+          </select>
+        </label>
+        <label class="form-row">Display name <input id="integration-name" maxlength="80" required></label>
+        <label id="integration-url-row" class="form-row" hidden>Endpoint URL <input id="integration-url" type="password" autocomplete="off" maxlength="2048" placeholder="https://…"></label>
+        <label id="integration-symbol-row" class="form-row" hidden>Ticker symbol <input id="integration-symbol" maxlength="24" placeholder="PLTR"></label>
+        <label id="integration-app-row" class="form-row" hidden>SEC application name <input id="integration-app" maxlength="80" placeholder="SentinelEngine/1.0"></label>
+        <label id="integration-email-row" class="form-row" hidden>SEC contact email <input id="integration-email" type="email" autocomplete="off" maxlength="150"></label>
+        <label id="integration-token-row" class="form-row" hidden>Telegram bot token <input id="integration-token" type="password" autocomplete="off" maxlength="175"></label>
+        <label id="integration-chat-row" class="form-row" hidden>Telegram chat ID <input id="integration-chat" type="password" autocomplete="off" maxlength="65"></label>
+        <label id="integration-base-row" class="form-row" hidden>Base URL <input id="integration-base" type="url" maxlength="2048"></label>
+        <label id="integration-model-row" class="form-row" hidden>Model Name <input id="integration-model" maxlength="120"></label>
+        <label id="integration-key-row" class="form-row" hidden>API Key <input id="integration-key" type="password" autocomplete="new-password" maxlength="512"></label>
+        <label id="integration-cap-row" class="form-row" hidden>Max Calls / Hour <input id="integration-cap" type="number" min="1" max="60" step="1"></label>
+        <label id="integration-local-row" class="toggle-row" hidden><input id="integration-local" type="checkbox" class="switch">Allow Local Gateway</label>
+        <label id="integration-enabled-row" class="toggle-row" hidden><input id="integration-enabled" type="checkbox" class="switch">Enable headline filter</label>
+      </div>
+      <p id="integration-editor-help" class="meta"></p>
+      <label id="integration-clear-row" class="toggle-row" hidden><input type="checkbox" class="switch" id="integration-clear">Clear saved credentials or endpoint</label>
+      <p id="integration-error" class="meta rose-text" role="status" hidden></p>
+      <div class="actions margin-footer"><button id="integration-cancel" class="button" type="button">Cancel</button><button id="integration-save" class="button primary" type="submit">Save Integration</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-summary">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-summary"></p>
+      <div class="actions"><button value="cancel" class="button" autofocus>Cancel</button><button id="confirm-action" value="confirm" class="button primary">Confirm</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

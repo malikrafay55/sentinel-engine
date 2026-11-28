@@ -1,0 +1,9 @@
+# Phase 6 protocol frozen before the 365-day run
+
+Use BTCUSDT, ETHUSDT and SOLUSDT. End the window at the latest already-closed 15-minute boundary when the single command starts. Take the preceding 365 days as one chronological window, split at 219 days. Execute each segment in a separate database with USD 10,000 initial equity and fresh cooldown, peak, positions and breaker state. A 200-candle indicator warm-up and a 35-day funding lead-in are context only. No pre-segment fills or equity carry across.
+
+Use the pre-declared trend and funding parameters implemented in the two isolated v2 modules. Funding z-score uses sample standard deviation over the last 90 available settlements, including the latest settlement, with at least 30 observations and standard deviation strictly above 1e-9. Use only settlements at or before the trigger's close timestamp. Evaluate only at the new closed 4h or 1h boundary as applicable. Frozen entry, bracket, cooldown and execution conditions apply in both segments.
+
+Use the existing Paper risk checks and fees with a 1 bps modeled half-spread, 2 bps adverse slippage, 5 bps perp taker fee per side and actual historical funding at its recorded timestamp. Evaluate bracket fills at 15-minute candle resolution, prioritize a stop on a dual hit, and use the already closed 15-minute close as the funding mark proxy. No historical macro/VIX/news are supplied. Cash and BTC spot close-to-close benchmarks use the same boundaries. Strategy attribution is from the combined portfolio, including its shared risk limits.
+
+All four holdout gates must pass: return > 0%, profit factor > 1.20, maximum drawdown < 15%, and fee plus funding drag < 3.0% of starting equity. A null profit factor does not pass. The frozen run is diagnostic only. Keep live v1 and its service settings unchanged.

@@ -1,0 +1,22 @@
+[Unit]
+Description=Sentinel Engine paper market monitor
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=%h/sentinel-engine
+EnvironmentFile=-%h/sentinel-engine/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/sentinel-engine/.venv/bin/python -m sentinel --paper
+Restart=on-failure
+RestartSec=10
+MemoryAccounting=yes
+MemoryMax=350M
+KillSignal=SIGTERM
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

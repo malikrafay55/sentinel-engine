@@ -1,0 +1,2380 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const nodes = selector => [...document.querySelectorAll(selector)];
+const list = value => Array.isArray(value) ? value : [];
+const viewNames = ["desk", "proposals", "markets", "journal", "settings"];
+const PAGE = "sentinel.desk.preferences.v1";
+const DAY = 86400000;
+const STOP_LIQUIDATION_ERROR = "Stop Loss must sit safely before the Estimated Liquidation Price — lower leverage or tighten Stop Loss";
+const fallbackPreferences = { zone: "UTC", density: "comfortable", stale: 15, chime: false, notification: false };
+let preferences = readPreferences();
+let snapshot = null;
+let activeView = "desk";
+let curveRange = "24H";
+let serverOffset = 0;
+let lastSnapshot = null;
+let etag = null;
+let streamState = "CONNECTING";
+let pollTimer = null;
+let snapshotRequest = null;
+let toastTimer;
+let sound;
+let source = null;
+let connectionStarted = 0;
+let lastPushReceipt = 0;
+let lastPushTs = null;
+let lastHeartbeatReceipt = 0;
+let lastHeartbeatTs = null;
+let reconnectTimer = null;
+let reconnectStep = 0;
+let reconnectCount = 0;
+let marketFilter = null;
+const pendingOutcomes = new Map();
+
+const number = (value, digits = 2, signed = false) => Number.isFinite(value)
+  ? value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits,
+    signDisplay: signed ? "exceptZero" : "auto" }) : "—";
+const usd = (value, signed = false) => Number.isFinite(value)
+  ? value.toLocaleString("en-US", { style: "currency", currency: "USD", signDisplay: signed ? "exceptZero" : "auto" }) : "—";
+const percent = (value, signed = false) => Number.isFinite(value) ? number(value, 2, signed) + "%" : "—";
+const marginName = mode => mode === "ISOLATED" ? "Isolated" : "Cross";
+const leverageLabel = (mode, multiple) => marginName(mode) + " " + multiple + "x";
+const tradeLeverage = position => position.market_type === "perp"
+  ? leverageLabel(position.margin_mode, position.leverage ?? 1) : "1x";
+const marginUsed = position => position.margin_used_usd ?? position.qty * position.entry_price;
+const marginReserved = open => open.reduce((sum, position) => sum + marginUsed(position) + position.fees_usd, 0);
+const ideaName = trigger => ({CATALYST:"News Catalyst", MOVER:"Big Mover", TECHNICAL:"Price Signal",
+  CONFLUENCE:"News + Price Signal", MANUAL:"Discretionary Order"}[trigger] ?? trigger);
+const price = value => number(value, Math.abs(value) >= 1000 ? 2 : Math.abs(value) >= 1 ? 3 :
+  Math.abs(value) >= 0.0001 ? 6 : 10);
+const tone = value => value > 0 ? "green-text" : value < 0 ? "rose-text" : "";
+const lower = value => String(value ?? "").toLowerCase();
+const serverNow = () => Date.now() + serverOffset;
+const age = ts => Number.isFinite(ts) ? Math.max(0, (serverNow() - ts) / 1000) : null;
+
+function duration(value, exact = false) {
+  if (!Number.isFinite(value)) return "—";
+  const s = Math.max(0, Math.floor(value));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m" + (exact ? " " + s % 60 + "s" : "");
+  if (s < 86400) return exact ? Math.floor(s / 3600) + "h " + Math.floor(s / 60) % 60 + "m " + s % 60 + "s"
+    : (s / 3600).toFixed(1) + "h";
+  return exact ? Math.floor(s / 86400) + "d " + Math.floor(s / 3600) % 24 + "h " + Math.floor(s / 60) % 60 + "m " + s % 60 + "s"
+    : (s / 86400).toFixed(1) + "d";
+}
+
+function stamp(ts, timeOnly = false) {
+  if (!Number.isFinite(ts)) return "—";
+  const iso = new Date(ts + (preferences.zone === "PKT" ? 18000000 : 0)).toISOString();
+  return (timeOnly ? iso.slice(11, 19) : iso.slice(0, 19).replace("T", " ")) + " " + preferences.zone;
+}
+
+function el(tag, className, text) {
+  const item = document.createElement(tag);
+  if (className) item.className = className;
+  if (text !== undefined && text !== null) item.textContent = text;
+  return item;
+}
+
+function text(id, value) {
+  $(id).textContent = value;
+}
+
+function badge(label, style = "") {
+  return el("span", "badge " + style, label);
+}
+
+function action(label, fn, className = "button") {
+  const button = el("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", fn);
+  return button;
+}
+
+function safeLink(value, label, className) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      const link = el("a", className, label);
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      return link;
+    }
+  } catch { /* Invalid provider URL is rendered as text. */ }
+  return el("span", className, label);
+}
+
+function metric(label, value, className = "") {
+  const node = el("div", "metric");
+  node.append(el("small", "", label), el("strong", "mono " + className, value));
+  return node;
+}
+
+function empty(root, label) {
+  root.replaceChildren(el("p", "empty", label));
+}
+
+function cell(value, className = "") {
+  const td = el("td", className);
+  if (value instanceof Node) td.append(value);
+  else td.textContent = value ?? "—";
+  return td;
+}
+
+function table(id, items, columns, width, emptyLabel) {
+  const body = $(id);
+  if (!items.length) {
+    const row = el("tr");
+    const column = cell(emptyLabel, "empty");
+    column.colSpan = width;
+    row.append(column);
+    body.replaceChildren(row);
+    return;
+  }
+  body.replaceChildren(...items.map(item => {
+    const row = el("tr");
+    row.append(...columns(item).map(value => Array.isArray(value) ? cell(...value) : cell(value)));
+    return row;
+  }));
+}
+
+function selected(selector, field, value) {
+  nodes(selector).forEach(node => node.setAttribute("aria-pressed", String(node.dataset[field] === value)));
+}
+
+function notify(message, error = false) {
+  const toast = $("toast");
+  toast.textContent = message;
+  toast.className = "toast " + (error ? "rose" : "");
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 4600);
+}
+
+function confirmAction(title, summary, label, danger = false) {
+  const dialog = $("confirm-dialog");
+  if (dialog.open) return Promise.resolve(false);
+  text("confirm-title", title);
+  text("confirm-summary", summary);
+  const accept = $("confirm-action");
+  accept.textContent = label;
+  accept.className = "button " + (danger ? "danger" : "primary");
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
+  });
+}
+
+async function post(path, payload) {
+  const response = await fetch(path, { method: "POST", headers: {
+    "Content-Type": "application/json", "X-Sentinel-Action": "1",
+  }, body: JSON.stringify(payload) });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw Error(data?.error || "HTTP " + response.status);
+  return data;
+}
+
+function setStream(state) {
+  streamState = state;
+  text("stream-text", state);
+  $("stream-badge").className = "status " + lower(state);
+  renderDiagnostics();
+}
+
+function renderDiagnostics() {
+  text("diag-stream", streamState);
+  text("diag-time", stamp(lastSnapshot));
+  const scan = snapshot?.last_scan;
+  text("diag-scan", scan ? stamp(scan.ts_ms) + " · " + scan.checked_count + " checked · " +
+    scan.candidates_count + " potential ideas" : "—");
+  text("diag-etag", etag || "—");
+  text("diag-reconnects", reconnectCount);
+  text("diag-push", lastPushTs === null ? "Awaiting first push" :
+    stamp(lastPushTs) + " · " + duration((Date.now() - lastPushReceipt) / 1000, true) + " old");
+  text("diag-heartbeat", lastHeartbeatTs === null ? "Awaiting heartbeat" :
+    stamp(lastHeartbeatTs) + " · " + duration((Date.now() - lastHeartbeatReceipt) / 1000, true) + " old");
+}
+
+function acceptSnapshot(data, nextTag) {
+  if (!Number.isFinite(data?.server_ts_ms)) throw Error("Invalid dashboard snapshot");
+  if (snapshot && data.server_ts_ms < snapshot.server_ts_ms) return;
+  etag = nextTag ?? etag;
+  lastSnapshot = data.server_ts_ms;
+  serverOffset = data.server_ts_ms - Date.now();
+  snapshot = data;
+  const open = list(data.open_positions);
+  const openIds = new Set(open.map(position => position.id));
+  for (const id of queuedClose) if (!openIds.has(id)) queuedClose.delete(id);
+  for (const position of open) if (Object.hasOwn(position, "close_requested")) queuedClose.delete(position.id);
+  detectProposals(list(data.proposals));
+  reportProposalOutcomes(list(data.proposals));
+  renderGlobal();
+  renderView();
+}
+
+async function refresh(manual = false) {
+  if (snapshotRequest) return snapshotRequest;
+  snapshotRequest = (async () => {
+    const headers = etag ? { "If-None-Match": etag } : {};
+    try {
+      const response = await fetch("/api/snapshot", { headers, cache: "no-store", signal: AbortSignal.timeout(6500) });
+      if (response.status !== 304) {
+        if (!response.ok) throw Error("HTTP " + response.status);
+        acceptSnapshot(await response.json(), response.headers.get("ETag"));
+      }
+      if (manual) notify(response.status === 304 ? "Snapshot is current" : "Snapshot updated");
+    } catch (error) {
+      if (manual || !snapshot) notify("Snapshot unavailable · " + error.message, true);
+    }
+  })();
+  try { await snapshotRequest; } finally { snapshotRequest = null; }
+}
+
+function startPolling() {
+  if (pollTimer !== null) return;
+  refresh();
+  pollTimer = setInterval(() => refresh(), 3000);
+}
+
+function connect() {
+  setStream("Syncing");
+  startPolling();
+  const connection = new EventSource("/api/stream");
+  source = connection;
+  connectionStarted = Date.now();
+  connection.addEventListener("snapshot", event => {
+    if (source !== connection) return;
+    try {
+      const data = JSON.parse(event.data);
+      acceptSnapshot(data, event.lastEventId ? 'W/"' + event.lastEventId + '"' : null);
+      lastPushTs = data.server_ts_ms;
+      lastPushReceipt = Date.now();
+      reconnectStep = 0;
+      clearInterval(pollTimer);
+      pollTimer = null;
+      setStream("Live");
+    } catch {
+      scheduleReconnect();
+    }
+  });
+  connection.addEventListener("heartbeat", event => {
+    if (source !== connection) return;
+    try {
+      const data = JSON.parse(event.data);
+      if (!Number.isFinite(data?.server_ts_ms)) return;
+      lastHeartbeatReceipt = Date.now();
+      lastHeartbeatTs = data.server_ts_ms;
+      serverOffset = lastHeartbeatTs - lastHeartbeatReceipt;
+      reconnectStep = 0;
+      clearInterval(pollTimer);
+      pollTimer = null;
+      setStream("Live");
+    } catch {
+      scheduleReconnect();
+    }
+  });
+  connection.onerror = () => { if (source === connection) scheduleReconnect(); };
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== null) return;
+  source?.close();
+  source = null;
+  reconnectCount += 1;
+  setStream("Reconnecting");
+  startPolling();
+  const delay = Math.min(10000, 1000 * 2 ** reconnectStep);
+  reconnectStep = Math.min(4, reconnectStep + 1);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
+}
+
+function watchStream() {
+  if (source && (source.readyState === EventSource.CLOSED ||
+      Date.now() - Math.max(connectionStarted, lastPushReceipt, lastHeartbeatReceipt) >= 25000)) scheduleReconnect();
+}
+
+function revalidate() {
+  refresh();
+  watchStream();
+}
+
+function showView(view, updateHash = true) {
+  if (!viewNames.includes(view)) return;
+  activeView = view;
+  for (const key of viewNames) {
+    $("view-" + key).hidden = key !== view;
+    $("tab-" + key).setAttribute("aria-selected", String(key === view));
+    $("tab-" + key).tabIndex = key === view ? 0 : -1;
+  }
+  if (updateHash) history.replaceState(null, "", "#" + view);
+  window.scrollTo(0, 0);
+  renderView();
+}
+
+function renderView() {
+  if (!snapshot) return;
+  const renderers = { desk: renderDesk, proposals: renderProposals, markets: renderMarkets,
+    journal: renderJournal, settings: renderSettings };
+  renderers[activeView]();
+  if ($("order-ticket").open) renderTicket();
+}
+
+function globalBadge(id, label, style) {
+  text(id,label);
+  $(id).className = "badge " + (style ?? "");
+}
+
+function renderGlobal() {
+  const mode = snapshot.settings?.execution_mode;
+  const regime = snapshot.regime?.macro_state;
+  const closed = snapshot.regime?.details?.us_core_session_open === false;
+  text("mode-badge", {MANUAL: "Manual", AUTO: "Auto", PAUSED: "Paused"}[mode] ?? "—");
+  $("mode-badge").classList.toggle("amber", mode === "PAUSED");
+  const label = {RISK_ON: "Risk-On", RISK_OFF: "Risk-Off", MARKET_CLOSED: "Market Closed", NEUTRAL: "Neutral"}[regime];
+  text("regime-badge", [label, closed && regime !== "MARKET_CLOSED" ? "Market Closed" : ""].filter(Boolean).join(" · "));
+  const vol = snapshot.regime?.vol_state;
+  text("vol-badge", vol ? " · " + vol + " vol" : "");
+  $("halt-badge").hidden = !snapshot.account?.halted_ts_ms;
+  text("nav-pending", list(snapshot.proposals).filter(p => p.status === "PENDING").length);
+}
+
+function tick() {
+  $("clock").textContent = preferences.zone;
+  $("clock").title = stamp(serverNow(), true);
+  if (activeView === "desk") {
+    text("desk-timestamp", lastSnapshot === null ? "" :
+      "Snapshot " + stamp(lastSnapshot, true) + " · " + duration(age(lastSnapshot), true) + " old");
+    renderDeskEvent();
+    text("regime-age", snapshot?.regime ? duration(age(snapshot.regime.ts_ms), true) + " old" : "—");
+    for (const node of nodes("#quote-freshness [data-delayed]")) {
+      const seconds = node.dataset.time ? age(Number(node.dataset.time)) : null;
+      const delayed = node.dataset.delayed === "1";
+      const stale = node.dataset.stale === "1" && seconds > preferences.stale;
+      node.textContent = (delayed ? "DELAYED" : stale ? "STALE" : seconds === null ? "—" : "LIVE") +
+        (seconds === null ? "" : " " + duration(seconds, true));
+      node.className = delayed || stale ? "amber-text" : seconds === null ? "meta" : "green-text";
+      node.parentElement.className = "freshness-row " + (delayed ? "delayed" : stale ? "stale" : seconds === null ? "" : "live");
+    }
+  }
+  if (activeView === "markets") {
+    updateFreshness();
+    updateReleaseCountdowns();
+  }
+  for (const time of $("view-" + activeView).querySelectorAll("[data-expires]")) {
+    const remaining = (Number(time.dataset.expires) - serverNow()) / 1000;
+    time.textContent = remaining <= 0 ? "Expired" : duration(remaining, true);
+    if (remaining <= 0) for (const button of time.closest(".proposal-row").querySelectorAll("button")) button.disabled = true;
+  }
+  if ($("order-ticket").open) {
+    renderTicket();
+    if (manualOrder?.quote && !manualOrder.busy && manualOrder.market !== "equity_sim" &&
+        !manualTicketQuote() && Date.now() - manualOrder.lastLookup > 3000) fetchTicketPrice(false);
+  }
+  if ($("manage-position-drawer").open) renderManage();
+  if (activeView === "settings") {
+    renderDiagnostics();
+    for (const time of nodes("[data-integration-tested]")) {
+      time.textContent="Tested " + duration(age(Number(time.dataset.integrationTested))) + " ago";
+    }
+  }
+}
+
+const inFlightClose = new Set();
+const queuedClose = new Set();
+
+function renderDesk() {
+  const account = snapshot.account || {};
+  const score = account.scorecard || {};
+  const equity = usd(account.equity_usd);
+  if (Number.isFinite(account.equity_usd)) {
+    const split = equity.lastIndexOf(".");
+    $("hero-equity").replaceChildren(document.createTextNode(equity.slice(0,split)),el("small","",equity.slice(split)));
+  } else text("hero-equity",equity);
+  for (const [id, value] of [["hero-pnl",score.net_pnl_total_usd],["hero-day",score.net_pnl_24h_usd]]) {
+    text(id,usd(value,true));
+    $(id).className = "mono " + tone(value);
+  }
+  renderGauge(account);
+  renderScorecard(score);
+  renderChart();
+  renderRegime();
+  renderOpen();
+  renderPulse();
+  renderPriority();
+  tick();
+}
+
+function renderGauge(account) {
+  const ceiling = 15;
+  const drawdown = account.drawdown_pct;
+  const halted = Boolean(account.halted_ts_ms);
+  const known = Number.isFinite(drawdown);
+  const svg = svgNode("svg", {viewBox:"0 0 112 69", role:"img",
+    "aria-label":"Drawdown " + percent(drawdown) + " · breaker ceiling " + percent(ceiling)});
+  const arc = {d:"M 10 57 A 46 46 0 0 1 102 57", fill:"none", "stroke-width":7, "stroke-linecap":"round"};
+  svg.append(svgNode("path", {...arc, stroke:"#27272f"}));
+  if (known && drawdown > 0) {
+    svg.append(svgNode("path", {...arc, stroke:halted ? "#f47174" : "#b18cfe", pathLength:100,
+      "stroke-dasharray":Math.min(100, 100 * drawdown / ceiling) + " 100"}));
+  }
+  svg.append(svgNode("text", {x:56,y:53,"text-anchor":"middle"}, percent(drawdown)));
+  $("risk-gauge").replaceChildren(svg);
+  text("risk-state", halted ? "HALTED" : known ?
+    percent(drawdown) + " down · " + percent(Math.max(0, ceiling - drawdown)) + " left before auto-pause" : "Awaiting account data");
+  $("risk-state").classList.toggle("rose-text", halted);
+}
+
+function renderScorecard(score) {
+  const measures = [
+    ["Win rate", percent(score.win_rate_pct), score.win_rate_pct / 100, "100% scale"],
+    ["Profit factor", number(score.profit_factor), score.profit_factor / 2, "0–2.0×"],
+  ];
+  const lines = measures.map(([label,value,fraction,scale],index) => {
+    const track = el("span", "score-segments");
+    track.title = scale;
+    track.setAttribute("aria-hidden","true");
+    for (let i=0; i<12; i++) track.append(el("i", i < Math.round(fraction * 12) ? "filled" : ""));
+    const meter = el("span","score-meter");
+    meter.append(track);
+    if (index === 1) meter.append(el("small","micro score-scale",scale));
+    const row = el("div","scorecard-line");
+    row.append(el("span","",label), meter, el("strong","",value));
+    return row;
+  });
+  const trades = el("div","scorecard-line");
+  const breakdown = el("span","score-meter");
+  const bar = el("span","trade-breakdown");
+  const { wins, losses } = score;
+  if (Number.isFinite(wins) && Number.isFinite(losses)) {
+    const settled = wins + losses;
+    if (settled) {
+      const won = el("i","trade-wins"), lost = el("i","trade-losses");
+      won.style.flexGrow = wins;
+      lost.style.flexGrow = losses;
+      bar.append(won,lost);
+    }
+    bar.setAttribute("aria-hidden","true");
+    breakdown.append(bar,el("small","trade-breakdown-label",wins + "W · " + losses + "L"));
+  }
+  trades.append(el("span","","Closed trades"),breakdown,el("strong","badge trade-count",number(score.trades_total,0)));
+  $("performance-tiles").replaceChildren(...lines,trades);
+}
+
+function renderRegime() {
+  const r = snapshot.regime;
+  const region = $("regime-metrics");
+  if (r) {
+    region.replaceChildren(metric("SPX", percent(r.spx_change_pct,true), tone(r.spx_change_pct)),
+      metric("VIX", number(r.vix_level)), metric("WTI Oil", percent(r.oil_change_pct,true), tone(r.oil_change_pct)),
+      metric("DXY", percent(r.dxy_change_pct,true), tone(r.dxy_change_pct)));
+  } else empty(region, "Awaiting a regime snapshot");
+  text("regime-time", r ? stamp(r.ts_ms,true) : "");
+  const tape = snapshot.market_tape;
+  $("quote-freshness").replaceChildren(...[
+    ["Crypto", list(tape?.crypto), "received_ts_ms", true],
+    ["Macro", list(tape?.macro), "source_ts_ms", false],
+    ["Equities", list(snapshot.equity_tape).filter(row => row.is_watchlist), "source_ts_ms", false],
+  ].map(([label,rows,key,stale]) => {
+    const times = rows.map(row => row[key]).filter(Number.isFinite);
+    const oldest = times.length ? Math.min(...times) : null;
+    const delayed = rows.some(row => Boolean(row.is_delayed));
+    const line = el("div","freshness-row");
+    const name = el("span","",label);
+    const dot = el("i","dot " + (delayed ? "sand" : oldest === null ? "" : "mint"));
+    name.prepend(dot);
+    const value = el("span");
+    value.dataset.delayed = delayed ? "1" : "0";
+    value.dataset.stale = stale ? "1" : "0";
+    value.dataset.time = oldest ?? "";
+    line.title = "Age of the oldest available " + lower(label) + " quote";
+    line.append(name,value);
+    return line;
+  }));
+}
+
+function renderOpen() {
+  const open = list(snapshot.open_positions);
+  const equity = snapshot.account?.equity_usd;
+  const capacity = Number.isFinite(equity) && snapshot.paper_limits
+    ? Math.max(0, equity * snapshot.paper_limits.max_portfolio_notional_x) : null;
+  text("open-count", open.length ? open.length + " open" : "No open trades");
+  $("open-count").classList.toggle("flat", open.length === 0);
+  const margins = open.map(marginUsed);
+  const total = margins.every(Number.isFinite) ? margins.reduce((sum, value) => sum + value, 0) : null;
+  $("capital-meter").replaceChildren(...(capacity > 0 ? margins.map((value, i) => {
+    const segment = el("span");
+    segment.style.width = 100 * Math.min(1, value / Math.max(capacity, total)) + "%";
+    segment.style.backgroundColor = ["#b18cfe","#8a77b3","#66617c"][i % 3];
+    segment.title = open[i].symbol + " · " + usd(value) + " margin used";
+    return segment;
+  }) : []));
+  const available = capacity === null ? null : Math.max(0, capacity - marginReserved(open));
+  $("capital-labels").replaceChildren(el("strong", "", "Margin Used " + usd(total)),
+    el("span", "", "Available Margin " + usd(available)));
+  const ratio = snapshot.account?.margin_ratio_pct;
+  $("margin-ratio").hidden = !open.some(position => position.market_type === "perp" && position.leverage > 1);
+  globalBadge("margin-ratio", "Margin Ratio " + percent(ratio), ratio >= 80 ? "amber" : "");
+  const body = $("open-body");
+  if (body.contains(document.activeElement)) return;
+  body.replaceChildren(...open.map(p => {
+    const manage = action("Manage", () => openManage(p.id));
+    manage.setAttribute("aria-label","Manage " + p.symbol);
+    const row = el("div","position-row");
+    const size = el("span","meta position-size");
+    size.append(badge(tradeLeverage(p)));
+    if (Number.isFinite(p.liquidation_price)) {
+      const liq = el("span", "", "Liq $" + price(p.liquidation_price));
+      liq.title = "Estimated paper liquidation price";
+      size.append(liq);
+    }
+    row.append(el("strong","",p.symbol), el("span",p.direction === "LONG" ? "green-text" : "rose-text",p.direction),
+      size, el("span",tone(p.unrealized_pnl_usd),usd(p.unrealized_pnl_usd,true)), manage);
+    return row;
+  }));
+}
+
+function renderPulse() {
+  const root = $("market-pulse");
+  const tape = snapshot.market_tape;
+  const entries = ["BTC","ETH","SOL","NVDA","SPY","CL=F"].map(label => {
+    const crypto = ["BTC","ETH","SOL"].includes(label);
+    const symbol = crypto ? label + "USDT" : label;
+    const matches = list(tape?.crypto).filter(row => row.symbol === symbol);
+    const row = crypto ? matches.find(item => lower(item.market_type) === "spot") ?? matches[0]
+      : list(snapshot.equity_tape).find(item => item.symbol === symbol) ??
+        list(tape?.macro).find(item => item.symbol === symbol);
+    const mark = crypto && Number.isFinite(row?.bid) && Number.isFinite(row?.ask) ? (row.bid + row.ask) / 2 : row?.price;
+    const change = crypto ? row?.day_change_pct
+      : row?.day_change_pct ?? row?.change_pct;
+    return {label,symbol,mark,change,delayed:Boolean(row?.is_delayed)};
+  });
+  if (!root.children.length) {
+    for (const {label,symbol} of entries) {
+      const button = action("", () => {
+        marketFilter = symbol;
+        $("equity-search").value = "";
+        showView("markets");
+      }, "pulse-item");
+      button.setAttribute("aria-label","Filter Markets to " + symbol);
+      const quote = el("span","pulse-quote");
+      quote.append(el("small","",label),el("strong"));
+      const change = el("span","pulse-change");
+      change.append(el("span","pulse-delta"), el("span","pulse-delay","DEL"));
+      button.append(el("span","pulse-chip",label === "CL=F" ? "OIL" : label),quote,change);
+      root.append(button);
+    }
+  }
+  entries.forEach(({mark,change,delayed},i) => {
+    const button = root.children[i];
+    button.querySelector("strong").textContent = price(mark);
+    const delta = button.querySelector(".pulse-delta");
+    delta.className = "pulse-delta " + tone(change);
+    delta.textContent = Number.isFinite(change) ? percent(change,true) : "";
+    button.querySelector(".pulse-delay").hidden = !delayed;
+  });
+}
+
+function managedPosition() {
+  return list(snapshot?.open_positions).find(position=>position.id===manageDraft?.id);
+}
+
+function loadProtection(position) {
+  manageDraft.stop=position.stop_loss;
+  manageDraft.target=position.take_profit;
+  manageDraft.trailing=position.trailing_stop_pct ?? null;
+  $("manage-stop").value=manageDraft.stop;
+  $("manage-target").value=manageDraft.target;
+  $("manage-trail-on").checked=manageDraft.trailing !== null;
+  $("manage-trail").value=manageDraft.trailing ?? 1;
+}
+
+function openManage(id) {
+  manageDraft={id,pct:100,busy:false,history:""};
+  const position=managedPosition();
+  if (!position) return;
+  text("manage-title","Manage " + position.symbol);
+  text("manage-message","");
+  loadProtection(position);
+  $("manage-history").replaceChildren();
+  $("manage-position-drawer").showModal();
+  renderManage();
+}
+
+function protectionChanges() {
+  const stop=$("manage-stop").valueAsNumber;
+  const target=$("manage-target").valueAsNumber;
+  const trailing=$("manage-trail-on").checked ? $("manage-trail").valueAsNumber : null;
+  const payload={};
+  if (stop!==manageDraft.stop) payload.stop_loss=stop;
+  if (target!==manageDraft.target) payload.take_profit=target;
+  if (trailing!==manageDraft.trailing) payload.trailing_stop_pct=trailing;
+  return payload;
+}
+
+function renderManage() {
+  if (!manageDraft || !$("manage-position-drawer").open) return;
+  const p=managedPosition();
+  const limits=snapshot.paper_limits;
+  const quote=p && limits ? ticketQuote(p,serverNow(),limits.max_quote_age_ms) : null;
+  const executable=quote && (!quote.is_delayed || p.market_type==="equity_sim" || p.leverage===1);
+  const sign=p?.direction==="SHORT" ? -1 : 1;
+  const touch=executable ? (sign===1 ? quote.bid : quote.ask) : null;
+  const fee=p && limits ? (limits.taker_fee_bps[p.market_type] ?? 0)/10000 : 0;
+  const slip=(limits?.slippage_bps ?? 0)/10000;
+  const breakeven=p ? p.entry_price*(1+sign*(2*fee+slip)) : null;
+  const busy=manageDraft.busy || inFlightClose.has(manageDraft.id);
+  const trail=$("manage-trail-on").checked;
+  $("manage-trail-controls").hidden=$("manage-trail").disabled=!trail;
+  text("manage-price",price(touch));
+  text("manage-pnl",usd(p?.unrealized_pnl_usd,true));
+  $("manage-pnl").className="mono "+tone(p?.unrealized_pnl_usd);
+  text("manage-margin",p ? (p.market_type==="perp" ? marginName(p.margin_mode)+" · "+p.leverage+"x" : "1x") : "—");
+  text("manage-liq",price(p?.liquidation_price));
+  $("manage-save").disabled=!p || busy || !Object.keys(protectionChanges()).length;
+  $("manage-breakeven").disabled=!p || busy || !executable || sign*(touch-breakeven)<=0;
+  $("manage-breakeven").title=!executable || sign*(touch-breakeven)<=0 ? "Price must be in profit first." : "";
+  selected("[data-close-pct]","closePct",String(manageDraft.pct));
+  const queued=p?.close_requested || queuedClose.has(manageDraft.id);
+  $("manage-slice").disabled=!p || busy || Boolean(queued);
+  text("manage-slice",queued ? "Close queued" : manageDraft.pct===100 ? "Close Position" : "Close Slice");
+  const exit=executable ? touch*(1-sign*slip) : null;
+  const net=executable ? sign*(exit-p.entry_price)*p.qty + p.funding_usd-p.fees_usd-exit*p.qty*fee : null;
+  const estimated=net!==null && p.margin_mode==="ISOLATED" && p.liquidation_price!=null ? Math.max(-p.margin_used_usd,net) : net;
+  text("manage-estimate",estimated===null ? "—" : usd(estimated*manageDraft.pct/100,true));
+  const partials=list(p?.partials);
+  const signature=JSON.stringify(partials);
+  if (signature!==manageDraft.history) {
+    manageDraft.history=signature;
+    $("manage-history").replaceChildren(...(partials.length ? partials.map(partial=>{
+      const row=el("li","meta");
+      row.append(el("span","",number(partial.close_pct,2)+"% · "+number(partial.qty_closed,6)+" units"),
+        el("span",tone(partial.net_pnl_usd),usd(partial.net_pnl_usd,true)),
+        el("time","",stamp(partial.ts_ms)));
+      return row;
+    }) : [el("li","meta","No partial closes yet.")]));
+  }
+  if (!p) text("manage-message","This paper position has closed.");
+}
+
+async function saveProtection(payload) {
+  const draft=manageDraft;
+  if (!draft || draft.busy || !managedPosition() || !Object.keys(payload).length) return;
+  draft.busy=true;
+  renderManage();
+  try {
+    const updated=await post("/api/positions/"+draft.id+"/modify",payload);
+    if (manageDraft===draft) {
+      loadProtection(updated);
+      text("manage-message","Protection updated.");
+    }
+    await refresh();
+  } catch(error) {
+    if (manageDraft===draft) text("manage-message",error.message);
+  } finally {
+    draft.busy=false;
+    if (manageDraft===draft) renderManage();
+  }
+}
+
+async function closePosition(position, pct) {
+  if (inFlightClose.has(position.id)) return;
+  if (!await confirmAction(pct === 100 ? "Close paper position?" : "Close " + pct + "% of this position?",
+    position.symbol + " " + position.direction + "\nThis queues " + pct +
+    "% of the remaining position at the next eligible quote.", "Queue close", true)) return;
+  inFlightClose.add(position.id);
+  renderOpen();
+  try {
+    await post("/api/positions/" + position.id + "/close", {close_pct:pct, note:"Manual dashboard close"});
+    queuedClose.add(position.id);
+    notify("Paper close queued for #" + position.id);
+  } catch (error) { text("manage-message",error.message); notify("Close failed · " + error.message, true); }
+  finally { inFlightClose.delete(position.id); renderOpen(); renderManage(); refresh(); }
+}
+
+function renderPriority() {
+  const pending = list(snapshot.proposals).filter(p => p.status === "PENDING");
+  const root = $("priority");
+  text("desk-queue-count", pending.length);
+  const ranked = pending.sort((a,b) => b.composite_score-a.composite_score || b.id-a.id).slice(0,6);
+  mountProposals(root, ranked, priorityCards, "No pending proposals");
+}
+
+function svgNode(name, fields = {}, label) {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+  Object.entries(fields).forEach(([key,value]) => element.setAttribute(key, value));
+  if (label !== undefined) element.textContent = label;
+  return element;
+}
+
+let chartSignature = "";
+function renderChart() {
+  const root = $("equity-chart");
+  const source = list(snapshot.equity_curve);
+  const cutoff = curveRange === "ALL" ? -Infinity : snapshot.server_ts_ms - (curveRange === "7D" ? 7 * DAY : DAY);
+  const points = source.filter(p => Number.isFinite(p.ts_ms) && Number.isFinite(p.equity_usd) && p.ts_ms >= cutoff);
+  const starting = snapshot.account?.starting_balance_usd;
+  const viewWidth = root.clientWidth;
+  const openCount = list(snapshot.open_positions).length;
+  const prior = source.findLast(p => Number.isFinite(p.equity_usd) && p.ts_ms < cutoff);
+  const signature = JSON.stringify([curveRange, preferences.zone, starting, viewWidth, openCount, prior, points]);
+  if (signature === chartSignature) return;
+  chartSignature = signature;
+  if (!points.length) {
+    text("trajectory-value", curveRange + ": —");
+    $("trajectory-value").className = "trajectory-value";
+    text("curve-meta", "");
+    return empty(root, "No equity samples in this window");
+  }
+  const values = points.map(p => p.equity_usd);
+  const low = Math.min(...values), high = Math.max(...values);
+  const [first, last] = [points[0], points.at(-1)];
+  const base = (prior ?? first).equity_usd;
+  const change = last.equity_usd - base;
+  const changePct = base ? percent(100 * change / base,true) : "—";
+  text("trajectory-value", curveRange + ": " + usd(change,true) + " (" + changePct + ")");
+  $("trajectory-value").className = "trajectory-value " + tone(change);
+  text("curve-meta", [
+    low === high ? "Flat across window" : "",
+    openCount + " open " + (openCount === 1 ? "position" : "positions"),
+    points.length + " ledger " + (points.length === 1 ? "point" : "points"),
+  ].filter(Boolean).join(" · "));
+  const w = Math.max(240,viewWidth), h = 205, left = 4, right = w-81, top = 13, bottom = 189;
+  const width = right-left, height = bottom-top;
+  const x = p => first.ts_ms === last.ts_ms ? left + width/2 : left + width*(p.ts_ms-first.ts_ms)/(last.ts_ms-first.ts_ms);
+  const validStarting = Number.isFinite(starting) && starting > 0;
+  const band = Math.max(1, Math.abs(low) * .015);
+  const domainLow = validStarting ? Math.min(low, starting * .985) : low - band;
+  const domainHigh = validStarting ? Math.max(high, starting * 1.015) : high + band;
+  const yPrice = value => bottom - height * (value-domainLow) / (domainHigh-domainLow);
+  const y = p => yPrice(p.equity_usd);
+  const svg = svgNode("svg", {viewBox:"0 0 " + w + " " + h, preserveAspectRatio:"none", tabindex:"0",
+    "data-domain-low":domainLow, "data-domain-high":domainHigh,
+    "aria-label":"Equity chart. Use the left and right arrow keys to inspect ledger points."});
+  const defs = svgNode("defs");
+  const gradient = svgNode("linearGradient",{id:"equity-fill", x1:"0%", y1:"0%", x2:"0%", y2:"100%"});
+  gradient.append(svgNode("stop",{offset:"0%","stop-color":"#b18cfe","stop-opacity":".17"}),
+    svgNode("stop",{offset:"100%","stop-color":"#b18cfe","stop-opacity":"0"}));
+  const grid = svgNode("pattern", {id:"equity-grid",width:21,height:21,patternUnits:"userSpaceOnUse"});
+  grid.append(svgNode("path", {d:"M 8 10.5 h 5 M 10.5 8 v 5",stroke:"#6e637f","stroke-opacity":".33",fill:"none"}));
+  defs.append(gradient,grid);
+  svg.append(defs,svgNode("rect",{x:left,y:top,width,height,fill:"url(#equity-grid)"}));
+  for (const value of [domainHigh,domainLow]) {
+    svg.append(svgNode("text",{x:w-1,y:yPrice(value)+4,"text-anchor":"end"},usd(value)));
+  }
+  if (validStarting) {
+    const ref = yPrice(starting);
+    svg.append(svgNode("line",{x1:left,x2:right,y1:ref,y2:ref,class:"chart-reference","data-starting-balance":starting}));
+    svg.append(svgNode("text",{x:w-1,y:ref+4,"text-anchor":"end",class:"chart-reference-label"},usd(starting)));
+  }
+  const line = points.map(p => x(p) + " " + y(p)).join(" L");
+  if (points.length > 1) svg.append(
+    svgNode("path",{d:"M"+line+" L"+x(last)+" "+bottom+" L"+x(first)+" "+bottom+" Z",fill:"url(#equity-fill)"}),
+    svgNode("path",{d:"M"+line,class:"chart-line"}));
+  const clusters = [];
+  const pixelScale = viewWidth / w;
+  for (const point of points) {
+    if (!["OPEN","CLOSE","PARTIAL_CLOSE","FUNDING"].includes(point.event_type)) continue;
+    const group = clusters.at(-1);
+    if (group && (x(point) - x(group[0])) * pixelScale <= 6) group.push(point);
+    else clusters.push([point]);
+  }
+  for (const group of clusters) {
+    const anchor = group[0];
+    const mark = svgNode("circle",{cx:x(anchor),cy:y(anchor),r:group.length > 1 ? 4.5 : 3.2,
+      fill:"#141417",stroke:"#b18cfe",class:"chart-event"});
+    mark.append(svgNode("title",{},group.map(p => p.event_type + " · " + stamp(p.ts_ms)).join("\n")));
+    svg.append(mark);
+  }
+  svg.append(svgNode("circle",{cx:x(last),cy:y(last),r:3.7,fill:"#b18cfe","aria-hidden":"true"}));
+  const cross = svgNode("line",{y1:top,y2:bottom,class:"chart-cross",visibility:"hidden"});
+  const dot = svgNode("circle",{r:4,fill:"#c4b5fd",visibility:"hidden"});
+  svg.append(cross,dot);
+  const tip = el("div","chart-tip");
+  tip.hidden = true;
+  let index = points.length-1;
+  function move(next) {
+    index = Math.max(0, Math.min(points.length-1, next));
+    const p = points[index];
+    const pos = x(p);
+    cross.setAttribute("x1",pos); cross.setAttribute("x2",pos);
+    cross.setAttribute("visibility","visible");
+    dot.setAttribute("cx",pos); dot.setAttribute("cy",y(p)); dot.setAttribute("visibility","visible");
+    tip.replaceChildren(el("strong","",stamp(p.ts_ms)), el("span","","Equity " + usd(p.equity_usd)),
+      el("span","","Drawdown " + percent(p.drawdown_pct)));
+    tip.hidden = false;
+    const [rootWidth, tipWidth] = [root.clientWidth, tip.offsetWidth];
+    const pixel = pos / w * rootWidth;
+    tip.style.left = Math.max(0, Math.min(rootWidth - tipWidth, pixel + (pixel > rootWidth*.62 ? -tipWidth-9 : 9))) + "px";
+  }
+  function hide() { tip.hidden=true; cross.setAttribute("visibility","hidden"); dot.setAttribute("visibility","hidden"); }
+  svg.addEventListener("pointermove", event => {
+    const rect = svg.getBoundingClientRect();
+    const px = (event.clientX-rect.left)/rect.width*w;
+    const nearest = points.reduce((best,p,i) => Math.abs(x(p)-px) < Math.abs(x(points[best])-px) ? i : best, 0);
+    move(nearest);
+  });
+  svg.addEventListener("pointerleave", hide);
+  svg.addEventListener("blur", hide);
+  svg.addEventListener("focus", () => move(index));
+  svg.addEventListener("keydown", event => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      move(index + (event.key === "ArrowLeft" ? -1 : 1));
+    }
+  });
+  root.replaceChildren(svg,tip);
+}
+
+let proposalView = "PENDING";
+let proposalFilter = "all";
+let visiblePending = [];
+let bulkInFlight = false;
+const proposalCards = new Map();
+const priorityCards = new Map();
+const proposalRequests = new Set();
+let ticketId = null;
+let manualOrder = null;
+let manageDraft = null;
+let ticketMargin = { leverage: 1, margin_mode: "CROSS" };
+let ticketSizing = "RISK_PCT";
+let marginContext = null;
+let marginBusy = false;
+
+function findProposal(id) {
+  return list(snapshot?.proposals).find(p => p.id === id);
+}
+
+function proposalAvailable(p) {
+  return p?.status === "PENDING" && p.expires_ts_ms > serverNow();
+}
+
+function matchesProposal(p) {
+  const term = lower($("proposal-search").value.trim());
+  const filters = {
+    all: true, gap: p.gap_warning,
+    catalyst: p.trigger_type === "CATALYST" || p.trigger_type === "CONFLUENCE",
+    mover: p.trigger_type === "MOVER", crypto: p.asset_class === "crypto",
+    equity: p.asset_class === "equity" || p.market_type === "equity_sim",
+  };
+  return filters[proposalFilter] && lower(p.symbol + " " + (p.headline ?? "")).includes(term);
+}
+
+function renderProposals() {
+  const all = list(snapshot.proposals);
+  const pending = all.filter(p => p.status === "PENDING");
+  const historyRows = all.filter(p => p.status !== "PENDING");
+  const mark = $("proposal-sort").value;
+  const compare = {
+    score: (a,b) => b.composite_score - a.composite_score,
+    expiry: (a,b) => a.expires_ts_ms - b.expires_ts_ms,
+    newest: (a,b) => b.created_ts_ms - a.created_ts_ms,
+  }[mark];
+  const rows = (proposalView === "PENDING" ? pending : historyRows).filter(matchesProposal)
+    .sort((a,b) => compare(a,b) || b.id - a.id);
+  visiblePending = proposalView === "PENDING" ? rows.filter(proposalAvailable).map(p => p.id) : [];
+  text("pending-count", pending.length);
+  text("history-count", historyRows.length);
+  text("proposal-count", rows.length + " shown · " + (proposalView === "PENDING" ? pending.length + " pending" : "recent decisions"));
+  $("bulk-reject").hidden = !visiblePending.length;
+  $("bulk-reject").disabled = bulkInFlight;
+  text("bulk-reject", "Reject filtered (" + visiblePending.length + ")");
+  mountProposals($("proposal-grid"), rows, proposalCards, "No proposals match this view");
+  tick();
+}
+
+function mountProposals(root, rows, cache, emptyLabel) {
+  // Keep focused buttons mounted when the live ranking changes.
+  if (root.contains(document.activeElement)) {
+    for (const card of root.querySelectorAll(".proposal-row")) {
+      cache.get(Number(card.dataset.id))?.update();
+    }
+    return;
+  }
+  const displays = rows.map(p => {
+    let view = cache.get(p.id);
+    if (!view || (p.status === "PENDING") !== view.editable) {
+      view = buildProposal(p, cache === priorityCards);
+      cache.set(p.id, view);
+    }
+    view.update();
+    return view.card;
+  });
+  for (const id of cache.keys()) if (!findProposal(id)) cache.delete(id);
+  if (!displays.length) empty(root, emptyLabel);
+  else if (root.children.length !== displays.length || displays.some((card,i) => root.children[i] !== card)) {
+    root.replaceChildren(...displays);
+  }
+}
+
+function bracketMath(p, stop=p.stop_loss, target=p.take_profit) {
+  const sign=p.direction==="SHORT" ? -1 : 1;
+  const risk=sign*(p.ref_price-stop);
+  const reward=sign*(target-p.ref_price);
+  return {risk,reward,ratio:risk>0&&reward>0 ? reward/risk : null};
+}
+
+function renderLadder(root,p,stop=p.stop_loss,target=p.take_profit) {
+  const {ratio}=bracketMath(p,stop,target);
+  const values=[["Entry ref",price(p.ref_price)],["Stop loss",price(stop)],["Take profit",price(target)],
+    ["R:R",Number.isFinite(ratio) ? number(ratio)+":1" : "—"]];
+  root.replaceChildren(...values.map(([label,value])=>{
+    const item=el("div","");
+    item.append(el("small","",label),el("strong","mono",value));
+    return item;
+  }));
+}
+
+function buildProposal(p, preview) {
+  const card = el("article", "proposal-row");
+  card.dataset.id = p.id;
+  card.dataset.status = p.status;
+  const editable = p.status === "PENDING";
+  const symbol = el("span","row-symbol");
+  const name = el("span");
+  const side = el("small");
+  side.append(el("span",p.direction === "LONG" ? "green-text" : "rose-text",p.direction),
+    document.createTextNode(p.trigger_type ? " · " + ideaName(p.trigger_type) : ""));
+  name.append(el("strong","",p.symbol),side);
+  symbol.append(el("span","symbol-chip",p.symbol.replace(/USDT$/,"").slice(0,5)),name);
+  const context = el("span","row-context");
+  const story = p.headline ? safeLink(p.headline_url,p.headline,"row-headline") : el("span","row-drivers");
+  if (p.headline) story.title = p.headline;
+  const gap = el("span","row-gap");
+  const secBadge = badge("", "sec-item");
+  const riskBadge = badge("Event Risk", "event-risk");
+  context.append(story,gap,secBadge,riskBadge);
+  const conviction = el("span","conviction");
+  const dots = Array.from({length:5},()=>el("i"));
+  dots.forEach(dot => dot.setAttribute("aria-hidden","true"));
+  const score = el("b"), scoreValueLabel = el("span","score-value");
+  score.append(scoreValueLabel,el("span","score-denominator"," / 100"));
+  conviction.append(...dots,score);
+  const bracket = el("span","row-bracket");
+  const prices = el("span"), ratio = el("small");
+  bracket.append(prices,ratio);
+  const end = el("span","row-end"), when = el("span","row-expiry");
+  end.append(when);
+  const buttons = [];
+  if (editable) {
+    card.tabIndex = 0;
+    card.setAttribute("aria-label","Open " + p.symbol + " order ticket");
+    const open = () => openTicket(p.id);
+    card.addEventListener("click",event=>{ if (!event.target.closest("a,button")) open(); });
+    card.addEventListener("keydown",event=>{
+      if (event.target === card && ["Enter"," "].includes(event.key)) {
+        event.preventDefault();
+        open();
+      }
+    });
+    if (!preview) {
+      const dismiss = action("×",async () => {
+        if (await confirmAction("Reject paper proposal?", "#" + p.id + " " + p.symbol, "Reject", true)) {
+          await decideProposal(p.id,"reject",{});
+        }
+      },"circle-action dismiss-row");
+      dismiss.setAttribute("aria-label", "Dismiss " + p.symbol);
+      dismiss.title = "Dismiss";
+      buttons.push(dismiss);
+    }
+    const ticket = action("›",open,"circle-action ticket-open");
+    ticket.setAttribute("aria-label","Open " + p.symbol + " order ticket");
+    buttons.push(ticket);
+    end.append(...buttons);
+  }
+  card.append(symbol,context,conviction,bracket,end);
+
+  function update() {
+    const current = findProposal(p.id);
+    const unavailable = !proposalAvailable(current) || proposalRequests.has(p.id) || bulkInFlight;
+    buttons.forEach(button=>{ button.disabled = unavailable; });
+    if (!current) return;
+    card.dataset.status = current.status;
+    gap.hidden = !current.gap_warning;
+    gap.textContent = "GAP " + percent(current.gap_pct,true);
+    secBadge.hidden = !current.sec_item_codes;
+    secBadge.textContent = "SEC 8-K · " + (current.sec_item_codes ?? "").replaceAll(",",", ");
+    secBadge.title = secBadge.textContent;
+    riskBadge.hidden = !current.event_risk_warning;
+    const scoreValue = current.composite_score;
+    dots.forEach((dot,i)=>dot.classList.toggle("filled",i < Math.ceil(scoreValue / 20)));
+    scoreValueLabel.textContent = number(scoreValue,0);
+    conviction.title = "Composite score " + number(scoreValue,1) + " / 100";
+    const components = [["Tech",current.technical_score],["Macro",current.macro_score],["Cat",current.catalyst_score]];
+    if (!p.headline) story.textContent = components.filter(([,value])=>Number.isFinite(value)&&value>0)
+      .map(([label,value])=>label+" "+number(value,Number.isInteger(value)?0:1)).join(" · ") || "—";
+    prices.textContent = price(current.ref_price) + " → " + price(current.stop_loss) + " / " + price(current.take_profit);
+    bracket.title = "Entry reference " + price(current.ref_price) + " · Stop loss " + price(current.stop_loss) +
+      " · Take profit " + price(current.take_profit);
+    const rr = bracketMath(current).ratio;
+    ratio.textContent = Number.isFinite(rr) ? number(rr,1) + "R" : "—";
+    if (current.status === "PENDING") when.dataset.expires = current.expires_ts_ms;
+    else {
+      delete when.dataset.expires;
+      when.textContent = current.status;
+      when.title = [stamp(current.decided_ts_ms ?? current.created_ts_ms),current.execution_origin,
+        current.position_id ? "Position #" + current.position_id : "", current.decision_note].filter(Boolean).join(" · ");
+    }
+  }
+  return {card,update,editable};
+}
+
+function reportProposalOutcomes(proposals) {
+  for (const [id, pending] of pendingOutcomes) {
+    const row = proposals.find(proposal => proposal.id === id);
+    if (!row && Date.now() - pending.addedAt > 300000) pendingOutcomes.delete(id);
+    if (row?.status === "EXECUTED") {
+      pendingOutcomes.delete(id);
+      notify("Proposal #" + id + " (" + row.symbol + ") executed · Position #" + row.position_id);
+    } else if (row?.status === "FAILED" || row?.status === "EXPIRED") {
+      pendingOutcomes.delete(id);
+      notify("Proposal #" + id + " (" + row.symbol + ") " + lower(row.status) + " · " +
+        (row.decision_note || "see audit log"), true);
+    }
+  }
+}
+
+async function decideProposal(id, decision, payload) {
+  const p = findProposal(id);
+  if (!proposalAvailable(p) || proposalRequests.has(id) || bulkInFlight
+      || (decision==="approve" && snapshot.settings?.execution_mode==="PAUSED")) return false;
+  proposalRequests.add(id);
+  renderView();
+  try {
+    await post("/api/proposals/" + id + "/" + decision, payload);
+    notify("Proposal #" + id + (decision === "approve" ? " queued for paper execution" : " rejected"));
+    if (decision === "approve") {
+      pendingOutcomes.set(id, { symbol: p.symbol, direction: p.direction, addedAt: Date.now() });
+      reportProposalOutcomes(list(snapshot.proposals));
+    }
+    await refresh();
+    return true;
+  } catch (error) {
+    notify("Proposal action failed · " + error.message, true);
+    if (ticketId===id) $("ticket-message").dataset.error=error.message;
+    return false;
+  } finally { proposalRequests.delete(id); renderView(); }
+}
+
+function openTicket(id) {
+  const p=findProposal(id);
+  if (!proposalAvailable(p)) return;
+  ticketId=id;
+  manualOrder=null;
+  $("manual-ticket-fields").hidden=$("manual-trail-row").hidden=$("manual-trail").disabled=true;
+  $("ticket-reject").hidden=$("ticket-story").hidden=false;
+  ticketMargin = p.market_type === "perp" ? defaultMargin() : { leverage:1, margin_mode:"CROSS" };
+  text("ticket-title",p.symbol+" · "+p.direction);
+  text("ticket-meta","Order ticket #"+id+" · "+ideaName(p.trigger_type));
+  $("ticket-risk").value=p.suggested_risk_pct ?? "";
+  $("ticket-margin-amount").value = "";
+  updateTicketSizing("RISK_PCT");
+  $("ticket-stop").value=p.stop_loss ?? "";
+  $("ticket-target").value=p.take_profit ?? "";
+  $("ticket-note").value="";
+  delete $("ticket-message").dataset.error;
+  const story=$("ticket-story");
+  story.replaceChildren();
+  if (p.headline) story.append(safeLink(p.headline_url,p.headline,"headline"));
+  if (p.rationale) story.append(el("p","meta",p.rationale));
+  if (p.gap_warning) story.append(el("p","gap-banner","Gap extension warning · "+percent(p.gap_pct,true)));
+  renderTicketIndicators(p);
+  const flags = [];
+  if (p.sec_item_codes) flags.push(badge("SEC 8-K · " + p.sec_item_codes.replaceAll(",",", "), "sec-item"));
+  if (p.event_risk_warning) flags.push(badge("Event Risk", "event-risk"));
+  $("ticket-catalyst-badges").hidden = !flags.length;
+  $("ticket-catalyst-badges").replaceChildren(...flags);
+  let verdict;
+  if (p.ai_verdict_json) {
+    try { verdict = JSON.parse(p.ai_verdict_json); } catch { /* Ignore a malformed historic field. */ }
+  }
+  $("ticket-ai").hidden = !verdict;
+  if (verdict) {
+    text("ticket-ai-thesis",verdict.thesis);
+    const risk = lower(verdict.priced_in_risk);
+    text("ticket-ai-risk",risk.charAt(0).toUpperCase() + risk.slice(1));
+    text("ticket-ai-score",number(verdict.materiality_score,0) + " / 100");
+  }
+  $("order-ticket").showModal();
+  renderTicket();
+}
+
+function openManualTicket(symbol="", market="perp") {
+  if (!snapshot) return notify("Waiting for paper desk data",true);
+  ticketId = null;
+  manualOrder = {symbol,market,direction:"LONG",quote:null,lastLookup:0,busy:false,loading:false};
+  ticketMargin = {leverage:1,margin_mode:"CROSS"};
+  text("ticket-title","New Paper Trade");
+  text("ticket-meta","Discretionary order");
+  $("manual-ticket-fields").hidden=$("manual-trail-row").hidden=$("manual-trail").disabled=false;
+  $("manual-symbol").value=symbol;
+  $("manual-market").value=market;
+  for (const id of ["ticket-story","ticket-ai","ticket-catalyst-badges","ticket-indicators","ticket-reject"]) $(id).hidden=true;
+  $("ticket-form").reset();
+  $("ticket-risk").value=Math.min(1,snapshot.paper_limits?.max_risk_pct ?? 1);
+  updateTicketSizing("RISK_PCT");
+  updateManualInstrument();
+  $("order-ticket").showModal();
+  $("manual-symbol").focus();
+  if (symbol) fetchTicketPrice();
+}
+
+function updateManualInstrument() {
+  if (!manualOrder) return;
+  const market = $("manual-market").value;
+  const symbol = $("manual-symbol").value.trim().toUpperCase();
+  if (manualOrder.market !== market) ticketMargin = {leverage:1,margin_mode:"CROSS"};
+  if (manualOrder.market !== market || manualOrder.symbol !== symbol) {
+    manualOrder = {...manualOrder,market,symbol,quote:null,loading:false,lastLookup:0};
+  }
+  if (market === "spot") manualOrder.direction="LONG";
+  selected("[data-manual-direction]","manualDirection",manualOrder.direction);
+  document.querySelector('[data-manual-direction="SHORT"]').disabled=market==="spot";
+  const suggestions = market === "equity_sim" ? list(snapshot.equity_tape).map(row=>row.symbol) :
+    [...list(snapshot.market_tape?.crypto).filter(row=>row.market_type===market).map(row=>row.symbol),
+      ...(market==="perp" ? list(snapshot.crypto_movers).map(row=>row.symbol) : [])];
+  $("manual-symbols").replaceChildren(...[...new Set(suggestions)].map(symbol=>{
+    const opt=el("option");
+    opt.value=symbol;
+    return opt;
+  }));
+  delete $("ticket-message").dataset.error;
+  renderTicket();
+}
+
+async function fetchTicketPrice(interactive=true) {
+  const draft=manualOrder;
+  if (!draft?.symbol || draft.loading || draft.busy) return;
+  draft.loading=true;
+  draft.lastLookup=Date.now();
+  if (interactive) delete $("ticket-message").dataset.error;
+  renderTicket();
+  try {
+    const query=new URLSearchParams({symbol:draft.symbol,market_type:draft.market});
+    const response=await fetch("/api/quote?" + query,{cache:"no-store",signal:AbortSignal.timeout(6500)});
+    const result=await response.json();
+    if (!response.ok) throw new Error(result.error || "Quote lookup failed");
+    if (manualOrder===draft) draft.quote=result;
+  } catch(error) {
+    if (interactive && manualOrder===draft) $("ticket-message").dataset.error=error.message;
+  } finally {
+    draft.loading=false;
+    if (manualOrder===draft) renderTicket();
+  }
+}
+
+function manualTicketQuote() {
+  const draft=manualOrder;
+  if (!draft?.quote) return null;
+  const quote=draft.quote;
+  const now=serverNow();
+  if (draft.market==="equity_sim") {
+    const tableQuote=ticketQuote({symbol:draft.symbol,market_type:draft.market},now,3000);
+    if (tableQuote && tableQuote.received_ts_ms>=quote.received_ts_ms) return {...tableQuote,market_state:"OPEN"};
+    return now-quote.received_ts_ms<=360000 && now-quote.source_ts_ms<=1200000 ?
+      {...quote,label:"DELAYED EQUITY"} : null;
+  }
+  const maxAge=snapshot.paper_limits?.max_quote_age_ms ?? 3000;
+  const live=ticketQuote({symbol:draft.symbol,market_type:draft.market,venue:"binance"},now,maxAge);
+  if (live?.label==="LIVE BBO" && live.received_ts_ms>=quote.received_ts_ms) return live;
+  return now-quote.received_ts_ms<=maxAge && (quote.source_ts_ms==null || now-quote.source_ts_ms<=maxAge)
+    ? {...quote,label:"LIVE BBO"} : null;
+}
+
+function updateTicketSizing(mode) {
+  ticketSizing = mode;
+  const byMargin = mode === "MARGIN_USD";
+  selected("[data-sizing]", "sizing", mode);
+  $("ticket-risk-field").hidden = $("ticket-risk").disabled = byMargin;
+  $("ticket-margin-field").hidden = $("ticket-margin-amount").disabled = !byMargin;
+  text("ticket-sizing-help", byMargin ?
+    "Trade size starts at margin × leverage. Check the estimated loss at your stop before approving." :
+    "Trade size is anchored to your Risk % stop loss. Higher leverage lowers the margin locked up.");
+  delete $("ticket-message").dataset.error;
+}
+
+function ticketPayload() {
+  const sizing = ticketSizing === "MARGIN_USD" ? {margin_usd:$("ticket-margin-amount").valueAsNumber}
+    : {risk_pct:$("ticket-risk").valueAsNumber};
+  return {...sizing, stop_loss:$("ticket-stop").valueAsNumber,
+    take_profit:$("ticket-target").valueAsNumber,note:$("ticket-note").value.trim(), ...ticketMargin};
+}
+
+function ticketQuote(p, now, maxAge) {
+  const synthetic = (row, label, halfBps) => ({
+    bid: row.price * (1 - halfBps / 10000), ask: row.price * (1 + halfBps / 10000),
+    received_ts_ms: row.received_ts_ms, label,
+  });
+  if (p.market_type === "equity_sim") {
+    const row = list(snapshot.equity_tape).find(quote => quote.symbol === p.symbol);
+    if (row && row.market_state !== "CLOSED" && now >= row.received_ts_ms && now - row.received_ts_ms <= 360000 &&
+        now >= row.source_ts_ms && now - row.source_ts_ms <= 1200000) return synthetic(row, "DELAYED", 3);
+    return null;
+  }
+  const quote = list(snapshot.market_tape?.crypto).find(item =>
+    item.symbol === p.symbol && item.market_type === p.market_type && item.venue === p.venue);
+  if (quote && now >= quote.received_ts_ms && now - quote.received_ts_ms <= maxAge &&
+      (quote.source_ts_ms == null || (now - quote.source_ts_ms >= -500 && now - quote.source_ts_ms <= maxAge))) {
+    return { ...quote, label: quote.is_delayed ? "DELAYED" : "LIVE BBO" };
+  }
+  const mover = p.market_type === "perp" && (snapshot.proposal_mover_quotes ?? list(snapshot.crypto_movers)).find(row =>
+    row.symbol === p.symbol && now >= row.received_ts_ms && now - row.received_ts_ms <= 120000);
+  return mover ? synthetic(mover, "MOVER 60s REST", 2) : null;
+}
+
+function ticketEstimate(p, payload, quote, limits, open, equity) {
+  const sign = p.direction === "SHORT" ? -1 : 1;
+  const slip = limits.slippage_bps / 10000;
+  const fee = limits.taker_fee_bps?.[p.market_type] / 10000;
+  const touch = sign === 1 ? quote.ask : quote.bid;
+  const opposite = sign === 1 ? quote.bid : quote.ask;
+  const entry = touch * (1 + sign * slip);
+  const stopFill = payload.stop_loss * (1 - sign * slip);
+  const targetFill = payload.take_profit * (1 - sign * slip);
+  const outside = sign * (opposite - payload.stop_loss) <= 0 || sign * (payload.take_profit - entry) <= 0;
+  if (outside || !(equity > 0)) return { outside };
+  const stopFees = fee * (entry + stopFill);
+  const loss = sign * (entry - stopFill) + stopFees;
+  const gain = sign * (targetFill - entry) - fee * (entry + targetFill);
+  const multiple = payload.leverage ?? 1;
+  const reserved = marginReserved(open);
+  const headroom = equity * limits.max_portfolio_notional_x - reserved;
+  const liquidate = opposite * (1 - sign * slip);
+  const entryLoss = sign * (entry - liquidate) + fee * (entry + liquidate);
+  const unitReserve = entry / multiple + fee * entry + limits.max_portfolio_notional_x * entryLoss;
+  const depth = sign === 1 ? quote.ask_size : quote.bid_size;
+  const maxRisk = Math.min(payload.risk_pct ?? limits.max_risk_pct, limits.max_risk_pct);
+  const requestedMargin = payload.margin_usd;
+  const sizingLimit = requestedMargin == null ? ["Your " + maxRisk + "% risk limit", equity * maxRisk / 100 / loss]
+    : ["Margin you chose", requestedMargin * multiple / entry];
+  const candidates = [
+    sizingLimit,
+    ["Max position limit", equity * limits.max_position_notional_x * multiple / entry],
+    ["Available margin", headroom / unitReserve],
+    ["Order-book depth", Number.isFinite(depth) ? depth : 1e12],
+  ];
+  const [binding, qty] = candidates.reduce((best, candidate) => candidate[1] < best[1] ? candidate : best);
+  if (!Number.isFinite(qty) || qty <= 0) return { noQuantity: true };
+  const margin = qty * entry / multiple;
+  const collateral = payload.margin_mode === "ISOLATED" ? margin : Math.max(margin, equity - reserved);
+  const liquidation = multiple > 1 ? Math.max(1e-9, entry - sign *
+    (collateral / qty - entry * limits.maintenance_margin_rate)) : null;
+  return { binding, qty, margin, liquidation, notional: qty * entry, loss: qty * loss, gain: qty * gain,
+    fees: qty * stopFees, ratio: gain / loss,
+    liquidationBeforeEntry: liquidation !== null && sign * ((quote.mark_price ?? opposite) - liquidation) <= 0,
+    stopBeyondLiquidation: liquidation !== null && sign * (payload.stop_loss - liquidation) <= 0 };
+}
+
+function renderTicket() {
+  const manual = manualOrder;
+  const manualQuote = manual ? manualTicketQuote() : null;
+  const reference = manualQuote ?? manual?.quote;
+  const p = manual ? {symbol:manual.symbol, market_type:manual.market, direction:manual.direction,
+    ref_price:reference ? (reference.bid+reference.ask)/2 : NaN} : findProposal(ticketId);
+  const message = $("ticket-message");
+  const current = Boolean(manual) || proposalAvailable(p);
+  const busy = manual ? manual.busy : proposalRequests.has(ticketId) || bulkInFlight;
+  if (manual) {
+    $("manual-fetch").disabled=!manual.symbol || manual.loading || busy;
+    $("manual-symbol").disabled=$("manual-market").disabled=busy;
+    document.querySelector('[data-manual-direction="LONG"]').disabled=busy;
+    document.querySelector('[data-manual-direction="SHORT"]').disabled=busy || manual.market==="spot";
+    text("manual-fetch",manual.loading ? "Fetching…" : "Fetch Price");
+  }
+  $("ticket-reject").disabled = !current || busy;
+  $("ticket-approve").disabled = true;
+  if (!p) {
+    text("ticket-message", "This proposal is no longer in the current snapshot.");
+    return false;
+  }
+  const limits = snapshot.paper_limits;
+  const maxRisk = Math.min(1, limits?.max_risk_pct ?? 1);
+  $("ticket-risk").max = maxRisk;
+  const payload = ticketPayload();
+  const {risk_pct, margin_usd, stop_loss, take_profit} = payload;
+  const open = list(snapshot.open_positions);
+  const equity = snapshot.account?.equity_usd;
+  const marginAvailable = limits && Number.isFinite(equity)
+    ? Math.max(0, equity * limits.max_portfolio_notional_x - marginReserved(open)) : null;
+  const marginInput = $("ticket-margin-amount");
+  marginInput.max = marginAvailable ?? "";
+  const {risk, reward} = bracketMath(p, stop_loss, take_profit);
+  const validity = {
+    "ticket-risk": risk_pct === undefined || (risk_pct >= .0001 && risk_pct <= maxRisk),
+    "ticket-margin-amount": margin_usd === undefined ||
+      (margin_usd >= 10 && marginAvailable !== null && margin_usd <= marginAvailable),
+    "ticket-stop": stop_loss >= 1e-12 && stop_loss <= 1e12 && risk > 0,
+    "ticket-target": take_profit >= 1e-12 && take_profit <= 1e12 && reward > 0,
+  };
+  Object.entries(validity).forEach(([id, valid]) => $(id).setAttribute("aria-invalid", String(!valid)));
+  const valid = Object.values(validity).every(Boolean);
+  const now = serverNow();
+  const quote = manual ? manualQuote : ticketQuote(p, now, limits?.max_quote_age_ms ?? 3000);
+  const mark = quote ? (quote.bid + quote.ask) / 2 : null;
+  const drift = mark !== null && p.ref_price > 0 ? 100 * (mark / p.ref_price - 1) : null;
+  const caution = Math.abs(drift) >= 2;
+  text("ticket-live", quote ? price(mark) + " · " + percent(drift, true) + " vs ref · " +
+    quote.label + " · " + duration(age(quote.received_ts_ms), true) + " old" +
+    (caution ? " · Price drift ≥2%" : "") : manual && reference && reference.market_state==="CLOSED"
+    ? "Market closed · Last price " + price(p.ref_price) : "No fresh quote available for this estimate");
+  $("ticket-live").classList.toggle("amber-text", caution || !quote);
+  const estimate = valid && quote && limits ? ticketEstimate(p, payload, quote, limits, open, equity) : {};
+  const isPerp = p.market_type === "perp";
+  const guard = !quote && valid && isPerp && payload.leverage > 1 && limits
+    ? ticketEstimate(p, payload, {bid:p.ref_price * .9998, ask:p.ref_price * 1.0002}, limits, open, equity)
+    : estimate;
+  const lever = payload.leverage;
+  text("ticket-margin", isPerp ? marginName(payload.margin_mode) + " · " + lever + "x ▾" : "1x · Spot / Stock");
+  $("ticket-margin").disabled = !isPerp || !current || busy;
+  text("ticket-approve", manual ? "Place Paper Order" :
+    "Approve Trade (" + (isPerp ? leverageLabel(payload.margin_mode, lever) : "1x") + ")");
+  renderLadder($("ticket-ladder"), p, stop_loss, take_profit);
+  text("ticket-power-label", "Buying Power (" + lever + "x)");
+  text("ticket-power", usd(limits && Number.isFinite(equity) ? Math.max(0, equity * limits.max_position_notional_x * lever) : null));
+  text("ticket-notional", Number.isFinite(estimate.notional) ?
+    usd(estimate.notional) + " (" + number(estimate.qty, 6) + " units)" : "—");
+  text("ticket-margin-used", usd(estimate.margin));
+  text("ticket-margin-available", usd(marginAvailable));
+  text("ticket-loss", Number.isFinite(estimate.loss) ?
+    usd(-estimate.loss, true) + " (" + percent(-100 * estimate.loss / equity) + ")" : "—");
+  text("ticket-gain", Number.isFinite(estimate.gain) ?
+    usd(estimate.gain, true) + " (" + number(estimate.ratio) + ":1)" : "—");
+  text("ticket-liquidation", Number.isFinite(estimate.liquidation) ? "$" + price(estimate.liquidation) : "—");
+  $("ticket-liquidation").classList.toggle("rose-text", Boolean(guard.stopBeyondLiquidation));
+  text("ticket-fees", usd(estimate.fees));
+  text("ticket-binding", estimate.binding ?? "—");
+  const remaining = p.expires_ts_ms - now;
+  const equityQuote = p.market_type === "equity_sim" &&
+    (manual ? reference : list(snapshot.equity_tape).find(row => row.symbol === p.symbol));
+  const blockers = [
+    [!current, "This proposal is no longer pending."],
+    [!manual && remaining < 5000, "Proposal expires in under 5 seconds."],
+    [manual && !reference, "Enter a symbol and fetch a price."],
+    [snapshot.settings?.execution_mode === "PAUSED", "Paper approvals are paused."],
+    [snapshot.account?.halted_ts_ms != null, "Drawdown circuit breaker is latched."],
+    [open.some(position => position.symbol === p.symbol), "Open position already exists for symbol."],
+    [limits && open.length >= limits.max_open_positions, "Maximum open paper positions reached."],
+    [p.market_type === "equity_sim" && (!equityQuote || equityQuote.market_state === "CLOSED"), "Equity market is closed."],
+    [manual && !quote, "Waiting for a fresh quote."],
+    [manual && !$("manual-trail").validity.valid, "Trailing Stop must be from 0.25% to 25%."],
+    [!validity["ticket-risk"], "Risk must be between 0.0001% and " + maxRisk + "%."],
+    [!validity["ticket-margin-amount"], marginAvailable >= 10
+      ? "Enter margin from $10 to " + usd(marginAvailable) + "." : "Available margin is below $10."],
+    [!valid, "Stop loss and take profit must bracket the reference in the trade direction."],
+    [estimate.outside, "Live price already outside bracket."],
+    [estimate.noQuantity, "No trade size fits the current limits."],
+    [guard.liquidationBeforeEntry || guard.stopBeyondLiquidation, STOP_LIQUIDATION_ERROR],
+  ];
+  const blocker = blockers.find(([blocked]) => blocked)?.[1];
+  const serviceError = message.dataset.error;
+  text("ticket-message", serviceError || blocker || (manual ? "" : "Expires in " + duration(remaining / 1000, true)));
+  message.className = "meta " + (blocker || serviceError ? "rose-text" : "");
+  $("ticket-approve").disabled = Boolean(blocker) || busy;
+  return !blocker && !busy;
+}
+
+async function bulkReject() {
+  if (!visiblePending.length || bulkInFlight) return;
+  const ids = visiblePending.slice();
+  if (!await confirmAction("Reject filtered proposals?",
+    "Reject " + ids.length + " visible pending proposal" + (ids.length === 1 ? "" : "s") + ". This records a decision for each proposal.",
+    "Reject " + ids.length, true)) return;
+  bulkInFlight = true;
+  renderProposals();
+  let done = 0;
+  const failed = [];
+  try {
+    for (const id of ids) {
+      try {
+        await post("/api/proposals/" + id + "/reject", {note:"Bulk rejected from dashboard"});
+        done++;
+      } catch (error) { failed.push("#" + id + " " + error.message); }
+    }
+    notify("Rejected " + done + " of " + ids.length + " proposals" +
+      (failed.length ? "\n" + failed.join("\n") : ""), Boolean(failed.length));
+    await refresh();
+  } finally { bulkInFlight = false; renderProposals(); }
+}
+
+let equitySort = { key: "symbol", ascending: true };
+let newsFilter = "all";
+
+function equityAge(row) {
+  return age(row.source_ts_ms) ?? row.staleness_sec;
+}
+
+function freshness(ts, delayed = false, stale = false) {
+  const element = badge("");
+  if (Number.isFinite(ts)) element.dataset.age = ts;
+  element.dataset.delayed = delayed ? "1" : "0";
+  element.dataset.stale = stale ? "1" : "0";
+  return element;
+}
+
+function updateFreshness() {
+  for (const element of $("view-markets").querySelectorAll("[data-delayed]")) {
+    const seconds = element.dataset.age === undefined ? null : age(Number(element.dataset.age));
+    const delayed = element.dataset.delayed === "1";
+    const stale = element.dataset.stale === "1" && seconds > preferences.stale;
+    element.textContent = (delayed ? "DELAYED" : seconds === null ? "AGE UNKNOWN" : stale ? "STALE" : "LIVE")
+      + (seconds === null ? "" : " " + duration(seconds));
+    element.className = "badge " + (delayed || stale ? "amber" : seconds === null ? "" : "emerald");
+  }
+}
+
+function compareValues(a,b,key) {
+  const left = key === "age" ? equityAge(a) : a[key];
+  const right = key === "age" ? equityAge(b) : b[key];
+  if (typeof left === "string") return left.localeCompare(right ?? "");
+  return (left ?? Infinity) === (right ?? Infinity) ? 0 : (left ?? Infinity) > (right ?? Infinity) ? 1 : -1;
+}
+
+function renderDeskEvent() {
+  const calendar = snapshot?.macro_calendar;
+  const now = serverNow();
+  const active = calendar?.active_event;
+  const next = calendar?.next_major;
+  const until = (next?.ts_ms - now) / 1000;
+  const label = active?.impact === "HIGH" ? "Event Window Active: " + active.name
+    : until >= 0 && until < DAY / 1000 ? "Next Event: " + next.name + " in " + duration(until,true) : "";
+  $("desk-event").hidden = !label;
+  text("desk-event",label);
+}
+
+function updateReleaseCountdowns() {
+  for (const node of nodes("#economic-releases [data-release]")) {
+    const seconds = (Number(node.dataset.release) - serverNow()) / 1000;
+    node.textContent = seconds > 0 ? "In " + duration(seconds,true) : "Scheduled now";
+  }
+}
+
+function marketTrade(symbol, market) {
+  const button = action("Trade", () => openManualTicket(symbol,market), "button market-trade");
+  button.setAttribute("aria-label","Trade " + symbol + " " + (market === "equity_sim" ? "stock" : market));
+  return button;
+}
+
+function renderMarkets() {
+  const releases = list(snapshot.macro_calendar?.upcoming);
+  $("economic-releases").replaceChildren(...releases.map(release => {
+    const line = el("li","release-row");
+    const name = el("span","",release.name);
+    const date = el("time","meta",stamp(release.ts_ms));
+    date.dateTime = new Date(release.ts_ms).toISOString();
+    const countdown = el("span","mono");
+    countdown.dataset.release = release.ts_ms;
+    const impact = badge(release.impact === "HIGH" ? "High impact" : "Medium impact",
+      release.impact === "HIGH" ? "event-risk" : "");
+    line.append(name,date,countdown,impact);
+    return line;
+  }));
+  if (!releases.length) $("economic-releases").append(el("li","meta","No upcoming releases scheduled."));
+  updateReleaseCountdowns();
+  const matchesMarket = row => !marketFilter || row.symbol === marketFilter;
+  $("clear-market-filter").hidden = !marketFilter;
+  text("clear-market-filter",marketFilter ? marketFilter + " ×" : "");
+  const search = lower($("equity-search").value.trim());
+  const equities = list(snapshot.equity_tape).filter(row => matchesMarket(row) && lower(row.symbol).includes(search)).sort((a,b) =>
+    (equitySort.ascending ? 1 : -1)*compareValues(a,b,equitySort.key) || a.symbol.localeCompare(b.symbol));
+  for (const button of nodes("#equity-sort button")) {
+    const col = button.closest("th");
+    if (button.dataset.key === equitySort.key) col.setAttribute("aria-sort",equitySort.ascending ? "ascending" : "descending");
+    else col.removeAttribute("aria-sort");
+  }
+  table("equity-body",equities,row=>[[row.symbol,"mono"],row.market_state,[price(row.price),"num"],
+    [percent(row.gap_pct,true),"num " + (Math.abs(row.gap_pct)>=5 ? "amber-text" : tone(row.gap_pct))],
+    [percent(row.day_change_pct,true),"num "+tone(row.day_change_pct)],freshness(row.source_ts_ms, row.is_delayed === 1),
+    marketTrade(row.symbol,"equity_sim")
+  ],7,"No matching equity quotes");
+  const sort = $("mover-sort").value;
+  const movers = list(snapshot.crypto_movers).filter(matchesMarket).sort((a,b) => sort === "quote_volume" ? b.quote_volume-a.quote_volume
+    : Math.abs(b.day_change_pct)-Math.abs(a.day_change_pct));
+  const compact = new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",notation:"compact",maximumFractionDigits:2});
+  table("mover-body",movers,row=>[[row.symbol,"mono"],[price(row.price),"num"],
+    [percent(row.day_change_pct,true),"num "+tone(row.day_change_pct)],
+    [Number.isFinite(row.quote_volume) ? compact.format(row.quote_volume) : "—","num"],marketTrade(row.symbol,"perp")],5,"No active movers above the scan threshold");
+  const crypto = list(snapshot.market_tape?.crypto).filter(matchesMarket);
+  text("bbo-legend", "Stale after " + preferences.stale + "s");
+  const bps = value => Number.isFinite(value) ? number(value,2,true) + " bps" : "—";
+  table("bbo-body",crypto,row=>[[row.symbol,"mono"],row.market_type?.toUpperCase(),[price(row.bid),"num"],[price(row.ask),"num"],
+    [bps(row.spread_bps),"num"],[bps(Number.isFinite(row.funding_rate) ? row.funding_rate*10000 : null),"num "+tone(row.funding_rate)],
+    freshness(row.received_ts_ms,row.is_delayed===1,true),marketTrade(row.symbol,row.market_type)],8,"No core crypto quotes");
+  table("macro-body",list(snapshot.market_tape?.macro).filter(matchesMarket),row=>[[row.symbol,"mono"],row.asset_class,
+    [price(row.price),"num"],[percent(row.change_pct,true),"num "+tone(row.change_pct)],
+    freshness(row.source_ts_ms,row.is_delayed===1)],5,"No macro quotes");
+  renderNews();
+  updateFreshness();
+}
+
+function renderNews() {
+  const term = lower($("news-search").value.trim());
+  const articles = list(snapshot.news).map(row => {
+    const tags = new Set(list(row.tags));
+    if (/\bsec\b|edgar/i.test(row.source)) tags.add("sec");
+    return {row,tags};
+  }).filter(({row,tags}) => (newsFilter === "all" || tags.has(newsFilter))
+    && lower(row.title + " " + row.source).includes(term));
+  const root = $("news-list");
+  if (!articles.length) return empty(root,"No headlines match");
+  root.replaceChildren(...articles.map(({row,tags}) => {
+    const item = el("article","feed-item");
+    const header = el("div","head-group");
+    header.append(el("time","mono",stamp(row.published_ts_ms)), el("span","meta",row.source),
+      ...[...tags].map(tag => badge(tag,tag === "sec" ? "cyan" : "")));
+    item.append(header,safeLink(row.url,row.title,"headline"));
+    return item;
+  }));
+}
+
+function summary(label,value) {
+  const item = el("span","",label);
+  item.append(el("strong","mono",value));
+  return item;
+}
+
+function renderJournal() {
+  const trades = list(snapshot.closed_positions);
+  const score = snapshot.account?.scorecard;
+  const sum = key => trades.length ? trades.reduce((v,t) => v + (t[key] ?? 0),0) : (score?.trades_total === 0 ? 0 : null);
+  $("closed-summary").replaceChildren(summary("Total closed", number(score?.trades_total,0)),
+    summary("Total net P&L", usd(score?.net_pnl_total_usd,true)),
+    summary("Fees / funding · displayed trades", usd(sum("fees_usd"))+" / "+usd(sum("funding_usd"),true)));
+  table("closed-body",trades,row=>[[stamp(row.closed_ts_ms),"mono"],["#"+row.id+" "+row.symbol,"mono"],
+    badge(row.direction,row.direction === "LONG" ? "emerald" : "rose"),
+    row.exit_reason === "LIQUIDATION" ? badge("Liquidation", "rose") : row.exit_reason,
+    [price(row.entry_price)+" / "+price(row.exit_price),"num"],tradeLeverage(row),
+    [usd(row.fees_usd)+" / "+usd(row.funding_usd,true),"num"],
+    [usd(row.net_pnl_usd,true),"num "+tone(row.net_pnl_usd)]],8,"No closed paper trades");
+  const outcomes = list(snapshot.outcome_summary);
+  $("outcome-empty").hidden = outcomes.some(row => row.resolved_count);
+  $("outcome-table").hidden = !outcomes.length;
+  table("outcome-body", outcomes, row => [
+    ({CATALYST:"News Catalysts", MOVER:"Crypto Movers"}[row.trigger_type] ?? ideaName(row.trigger_type)),
+    {APPROVED:"Trades You Approved", REJECTED:"Ideas You Rejected", EXPIRED:"Ideas That Expired"}[row.decision],
+    [row.resolved_count + " / " + row.count,"num"], [percent(row.target_hit_pct),"num"],
+    [percent(row.stop_hit_pct),"num"], [percent(row.avg_4h_pct,true),"num"],
+    [percent(row.avg_mfe_pct,true),"num"], [percent(row.avg_mae_pct,true),"num"],
+  ], 8, "Collecting 24h data…");
+  renderAudit();
+  const health = list(snapshot.feed_health);
+  const region = $("health-grid");
+  text("health-summary",health.length ? health.filter(row=>row.status==="ok").length+" / "+health.length+" OK" : "—");
+  if (!health.length) return empty(region,"No adapter health records");
+  region.replaceChildren(...health.map(row => {
+    const card = el("article","health");
+    const head = el("div","head-group");
+    head.append(el("strong","",row.adapter_name),
+      badge((row.status ?? "UNKNOWN").toUpperCase(),{ ok:"emerald", degraded:"amber", error:"rose" }[row.status]));
+    card.append(head,el("p","meta mono","Rows "+number(row.rows_written,0)+" · Errors "+number(row.error_count,0)),
+      el("p","meta mono","Last OK "+stamp(row.last_ok_ts_ms)));
+    if (row.last_error) card.append(el("p","meta "+(row.status==="error" ? "rose-text" : "amber-text"),row.last_error));
+    return card;
+  }));
+}
+
+function renderAudit() {
+  const actor = $("audit-actor").value;
+  const term = lower($("audit-search").value.trim());
+  const rows = list(snapshot.audit_log).filter(row => (actor==="all" || row.actor===actor) &&
+    lower([row.actor,row.event_type,row.entity_type,row.entity_id,row.summary].join(" ")).includes(term));
+  text("audit-count",rows.length+" events");
+  const root = $("audit-list");
+  if (!rows.length) return empty(root,"No audit events match");
+  root.replaceChildren(...rows.map(row => {
+    const card = el("article","feed-item");
+    const head = el("div","head-group");
+    head.append(badge(row.actor,row.actor==="USER" ? "cyan" : ""), el("strong","mono",row.event_type),
+      el("time","mono",stamp(row.ts_ms)));
+    if (row.entity_id != null) head.append(el("span","meta mono",row.entity_type+" #"+row.entity_id));
+    card.append(head,el("p","",row.summary));
+    return card;
+  }));
+}
+
+let draftMode = null;
+let engineDirty = false;
+let engineBusy = false;
+const currentSettings = () => snapshot?.settings;
+
+function syncEngineInputs() {
+  const state = currentSettings();
+  if (!state) return;
+  draftMode = state.execution_mode;
+  $("min-score").value = state.auto_min_score;
+  $("min-score-range").value = state.auto_min_score;
+  $("max-auto").value = state.auto_max_daily_trades;
+  $("gap-chase").checked = state.auto_allow_gap_chase;
+  selected("[data-mode]","mode",draftMode);
+}
+
+function defaultMargin() {
+  return { leverage: snapshot?.settings?.default_leverage ?? 1, margin_mode: snapshot?.settings?.margin_mode ?? "CROSS" };
+}
+
+const leverageStops = [1, 3, 5, 10, 25, 50, 100];
+
+function sliderPosition(leverage) {
+  const end = leverageStops.findIndex(stop => stop >= leverage);
+  if (end === 0) return 0;
+  const start = leverageStops[end - 1];
+  return Math.round(100 * (end - 1 + (leverage - start) / (leverageStops[end] - start)));
+}
+
+function sliderLeverage(position) {
+  const segment = Math.min(Math.floor(position / 100), leverageStops.length - 2);
+  const start = leverageStops[segment];
+  return Math.round(start + (leverageStops[segment + 1] - start) * (position / 100 - segment));
+}
+
+function renderMarginForm(syncSlider = true) {
+  const selected = document.querySelector('#margin-form input[name="margin-mode"]:checked').value;
+  const value = $("margin-leverage").valueAsNumber;
+  const valid = Number.isInteger(value) && value >= 1 && value <= 100;
+  if (valid) {
+    if (syncSlider) $("margin-range").value = sliderPosition(value);
+    $("margin-range").setAttribute("aria-valuetext", value + "x");
+  }
+  text("margin-explanation", selected === "CROSS" ?
+    "Available paper account equity backs this trade. Liquidation can use the balance available to cross trades." :
+    "This trade uses its own margin. In the paper model, a loss on the trade is capped at that margin.");
+  $("margin-risk").hidden = !(valid && value >= 10);
+  text("margin-risk", "High leverage (" + value + "x). A smaller adverse price move can liquidate the trade. Set your stop before the liquidation level.");
+  $("margin-confirm").disabled = !valid || marginBusy;
+  $("margin-minus").disabled = value <= 1;
+  $("margin-plus").disabled = value >= 100;
+  for (const button of nodes("[data-leverage]")) button.setAttribute("aria-pressed", String(Number(button.dataset.leverage) === value));
+}
+
+function openMargin(context) {
+  if (context === "ticket" && (manualOrder?.market ?? findProposal(ticketId)?.market_type) !== "perp") return;
+  const draft = context === "ticket" ? ticketMargin : defaultMargin();
+  marginContext = context;
+  const radio = document.querySelector('#margin-form input[value="' + draft.margin_mode + '"]');
+  radio.checked = true;
+  $("margin-leverage").value = draft.leverage;
+  $("margin-error").hidden = true;
+  text("margin-confirm", context === "ticket" ? "Apply to Ticket" : "Save Default");
+  renderMarginForm();
+  radio.setAttribute("autofocus", "");
+  $("margin-modal").showModal();
+  radio.removeAttribute("autofocus");
+}
+
+function changeMarginLeverage(value, syncSlider = true) {
+  $("margin-leverage").value = Math.max(1, Math.min(100, value || 1));
+  renderMarginForm(syncSlider);
+}
+
+async function saveMargin(event) {
+  event.preventDefault();
+  if (marginBusy || !$("margin-form").reportValidity()) return;
+  const value = $("margin-leverage").valueAsNumber;
+  const mode = document.querySelector('#margin-form input[name="margin-mode"]:checked').value;
+  if (marginContext === "ticket") {
+    ticketMargin = {leverage:value, margin_mode:mode};
+    $("margin-modal").close();
+    renderTicket();
+    return;
+  }
+  marginBusy = true;
+  renderMarginForm();
+  try {
+    const saved = await post("/api/settings/mode", {default_leverage:value, margin_mode:mode});
+    snapshot.settings = saved;
+    $("margin-modal").close();
+    renderSettings();
+    notify("Paper trade defaults saved");
+    await refresh();
+  } catch (error) {
+    $("margin-error").hidden = false;
+    text("margin-error", error.message);
+  } finally {
+    marginBusy = false;
+    renderMarginForm();
+  }
+}
+
+const integrationKinds = {
+  rss_feed:["RSS News Feed","news"], sec_edgar:["SEC EDGAR","news"],
+  telegram:["Telegram","alerts"], webhook:["Webhook","alerts"],
+  equity_watchlist:["Stock Watchlist","stocks"], mover_exclude:["Muted Mover","muted"],
+  llm_provider:["Optional AI","ai"],
+};
+const indicatorGroups = [
+  ["Momentum & Volume",["momentum","volume"]], ["Volatility & Stops",["volatility"]],
+  ["Market Mood",["macro"]], ["News & Filings",["catalyst"]], ["Safety Guards",["risk_guard"]],
+];
+const parameterLabels = {
+  min_move_pct:"Mover change (%)", equity_min_move_pct:"Stock change (%)", min_volume_ratio:"Volume ratio",
+  exhaustion_cutoff:"Range cutoff (0–1)", atr_mult:"Stop ATR multiple", reward_risk:"Target-to-stop ratio",
+  vix_caution:"VIX caution level", min_catalyst_score:"Minimum news score", gap_warn_pct:"Gap warning (%)",
+  cooldown_hours:"Cooldown hours", window_minutes:"Window (minutes)", block_auto:"Pause automatic entries",
+};
+let integrationFilter="all";
+let integrationEditor=null;
+let integrationSaving=false;
+let integrationSignature="";
+let indicatorSignature="";
+const integrationBusy=new Set();
+const indicatorDrafts=new Map();
+const indicatorBusy=new Set();
+
+function flipSwitch(label, checked, changed) {
+  const input=el("input","switch");
+  input.type="checkbox";
+  input.checked=checked;
+  input.setAttribute("aria-label",label);
+  input.addEventListener("change",()=>changed(input.checked));
+  return input;
+}
+
+async function integrationAction(row, operation, payload) {
+  if (integrationBusy.has(row.id)) return;
+  integrationBusy.add(row.id);
+  renderIntegrations();
+  try {
+    const result=await post("/api/integrations/"+row.id+"/"+operation,payload);
+    if (operation==="test") notify(result.message,result.status!=="ok");
+    else notify(operation==="delete" ? "Integration removed" : "Integration updated");
+    await refresh();
+  } catch(error) { notify(error.message,true); }
+  finally { integrationBusy.delete(row.id); renderIntegrations(); }
+}
+
+function renderIntegrations() {
+  const data=list(snapshot?.integrations);
+  const signature=JSON.stringify([data,integrationFilter,[...integrationBusy]]);
+  if (signature===integrationSignature) return;
+  integrationSignature=signature;
+  const rows=data.filter(row=>integrationFilter==="all" || integrationKinds[row.kind]?.[1]===integrationFilter);
+  const root=$("integration-list");
+  if (!rows.length) return empty(root,"No integrations in this group.");
+  root.replaceChildren(...rows.map(row=>{
+    const box=el("div","settings-entry");
+    const info=el("div");
+    const status={ok:"Connected",unconfigured:"Not Configured",error:"Error",degraded:"Check connection"}[row.last_status] || "Not tested";
+    const tone={ok:"emerald",error:"rose",degraded:"amber"}[row.last_status] || "";
+    const header=el("div","head-group");
+    header.append(el("strong","",row.name),badge(integrationKinds[row.kind]?.[0] || row.kind),el("span","status "+tone,status));
+    info.append(header);
+    const detail=[row.config?.symbol,row.secret_preview,row.last_error].filter(Boolean).join(" · ");
+    if (detail) info.append(el("small","meta",detail));
+    if (row.last_tested_ts_ms) {
+      const time=el("time","meta","Tested " + duration(age(row.last_tested_ts_ms))+" ago");
+      time.dataset.integrationTested=row.last_tested_ts_ms;
+      info.append(time);
+    }
+    const controls=el("div","actions");
+    const toggle=flipSwitch("Enable "+row.name,row.enabled,enabled=>integrationAction(row,"update",{enabled}));
+    const test=action(row.kind==="llm_provider" ? "Test Connection" : "Test",()=>integrationAction(row,"test",{}),"button");
+    const edit=action("Edit",()=>openIntegration(row),"button");
+    controls.append(toggle,test,edit);
+    if (!row.built_in) controls.append(action("Remove",async()=>{
+      if (await confirmAction("Remove integration?",row.name,"Remove",true)) await integrationAction(row,"delete",{});
+    },"button danger"));
+    for (const button of controls.children) button.disabled=integrationBusy.has(row.id);
+    box.append(info,controls);
+    return box;
+  }));
+}
+
+function integrationFields() {
+  const kind=$("integration-kind").value;
+  const endpoint=kind==="rss_feed" || kind==="webhook";
+  const symbol=kind==="equity_watchlist" || kind==="mover_exclude";
+  const ai=kind==="llm_provider";
+  const fields={url:endpoint,symbol,app:kind==="sec_edgar",email:kind==="sec_edgar",
+    token:kind==="telegram",chat:kind==="telegram",base:ai,model:ai,key:ai,cap:ai,local:ai,enabled:ai,
+    clear:Boolean(integrationEditor)&&(endpoint||kind==="sec_edgar"||kind==="telegram"||ai)};
+  for (const [key,visible] of Object.entries(fields)) {
+    $("integration-"+key+"-row").hidden=!visible;
+    $("integration-"+key).disabled=!visible;
+  }
+  $("integration-url").required=endpoint&&!integrationEditor;
+  $("integration-symbol").required=symbol;
+  $("integration-base").required=$("integration-cap").required=ai;
+  text("integration-editor-help",kind==="webhook" ? "The URL is kept private. Testing sends one paper-mode ping to this endpoint."
+    : ai ? "When enabled, screened public headlines and SEC filing text are sent to this provider. Leave the API key blank to keep the saved key."
+    : integrationEditor&&fields.clear ? "Leave secret fields blank to keep the current values." : "");
+}
+
+function openIntegration(row=null) {
+  integrationEditor=row;
+  $("integration-form").reset();
+  $("integration-kind-row").hidden=Boolean(row);
+  $("integration-kind").value=row?.kind ?? "rss_feed";
+  $("integration-name").value=row?.name ?? "";
+  $("integration-symbol").value=row?.config?.symbol ?? "";
+  $("integration-app").value=row?.config?.app_name ?? "SentinelEngine/1.0";
+  $("integration-base").value=row?.config?.base_url ?? "https://openrouter.ai/api/v1";
+  $("integration-model").value=row?.config?.model ?? "";
+  $("integration-cap").value=row?.config?.max_calls_per_hour ?? 20;
+  $("integration-local").checked=row?.config?.allow_local_gateway === true;
+  $("integration-enabled").checked=row?.kind==="llm_provider" && row.enabled;
+  $("integration-error").hidden=true;
+  text("integration-title",row ? "Edit Integration" : "Add Integration");
+  integrationFields();
+  if (!$("integration-dialog").open) $("integration-dialog").showModal();
+}
+
+async function saveIntegration(event) {
+  event.preventDefault();
+  if (integrationSaving || !$("integration-form").reportValidity()) return;
+  const kind=$("integration-kind").value;
+  const row=integrationEditor;
+  const value=key=>$("integration-"+key).value.trim();
+  const payload={name:value("name")};
+  const clear=row && $("integration-clear").checked;
+  if (clear) payload.clear_secret=true;
+  if (!row) payload.kind=kind;
+  if (kind==="rss_feed" || kind==="webhook") {
+    if (value("url")) payload.config={url:value("url")};
+  } else if (kind==="equity_watchlist"||kind==="mover_exclude") {
+    payload.config={symbol:value("symbol")};
+  } else if (kind==="sec_edgar") {
+    payload.config={app_name:value("app")};
+    if (value("email")) payload.secret={contact_email:value("email")};
+  } else if (kind==="llm_provider") {
+    payload.config={base_url:value("base"),model:value("model"),
+      allow_local_gateway:$("integration-local").checked,max_calls_per_hour:$("integration-cap").valueAsNumber};
+    payload.enabled=$("integration-enabled").checked;
+    if (value("key")) payload.secret=value("key");
+  } else if (kind==="telegram"&&(value("token")||value("chat"))) {
+    payload.secret={token:value("token"),chat_id:value("chat")};
+  }
+  integrationSaving=true;
+  $("integration-save").disabled=true;
+  $("integration-error").hidden=true;
+  try {
+    await post(row ? "/api/integrations/"+row.id+"/update" : "/api/integrations",payload);
+    $("integration-dialog").close();
+    $("integration-form").reset();
+    notify("Integration saved");
+    await refresh();
+  } catch(error) {
+    $("integration-error").hidden=false;
+    text("integration-error",error.message);
+  } finally {
+    integrationSaving=false;
+    $("integration-save").disabled=false;
+  }
+}
+
+function indicatorRow(row) {
+  const draft=indicatorDrafts.get(row.key) ?? {enabled:row.enabled,weight:row.weight,params:{...row.params}};
+  const box=el("form","settings-entry");
+  const info=el("div");
+  info.append(el("strong","",row.label),el("small","meta",row.description));
+  const controls=el("div","actions");
+  const remember=()=>indicatorDrafts.set(row.key,draft);
+  controls.append(flipSwitch("Active: "+row.label,draft.enabled,enabled=>{draft.enabled=enabled;remember();}));
+  const inputFor=(label,current,changed,min,max)=>{
+    const wrapper=el("label","form-row meta",label);
+    const input=el("input");
+    input.type="number";input.value=current;input.step="any";input.required=true;
+    if (min!=null) input.min=min;
+    if (max!=null) input.max=max;
+    input.addEventListener("input",()=>{changed(input.valueAsNumber);remember();});
+    wrapper.append(input);
+    return wrapper;
+  };
+  if (!["risk_guard","volatility"].includes(row.category)) controls.append(inputFor("Weight",draft.weight,n=>draft.weight=n,0,100));
+  for (const [key,setting] of Object.entries(draft.params)) {
+    const label=parameterLabels[key] || key;
+    if (typeof setting==="boolean") {
+      const field=el("label","toggle-row meta",label);
+      field.prepend(flipSwitch(label,setting,enabled=>{draft.params[key]=enabled;remember();}));
+      controls.append(field);
+    } else {
+      const input=inputFor(label,setting,n=>draft.params[key]=n);
+      if (key==="window_minutes") Object.assign(input.querySelector("input"),{min:1,max:120,step:1});
+      controls.append(input);
+    }
+  }
+  const submit=el("button","button","Save");
+  submit.type="submit";
+  submit.disabled=indicatorBusy.has(row.key);
+  controls.append(submit);
+  box.append(info,controls);
+  box.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if (indicatorBusy.has(row.key) || !box.reportValidity()) return;
+    indicatorBusy.add(row.key);
+    submit.disabled=true;
+    try {
+      await post("/api/indicators/"+row.key+"/update",draft);
+      indicatorDrafts.delete(row.key);
+      notify("Indicator saved");
+      await refresh();
+    } catch(error) { notify(error.message,true); }
+    finally { indicatorBusy.delete(row.key);submit.disabled=false; }
+  });
+  return box;
+}
+
+function renderIndicators() {
+  const rows=list(snapshot?.indicators);
+  const signature=JSON.stringify(rows);
+  if (signature===indicatorSignature) return;
+  indicatorSignature=signature;
+  const root=$("indicator-list");
+  if (!rows.length) return empty(root,"Signal rules are unavailable.");
+  const sections=indicatorGroups.flatMap(([heading,categories])=>{
+    const filtered=rows.filter(row=>categories.includes(row.category));
+    return filtered.length ? [el("h3","settings-group",heading),...filtered.map(indicatorRow)] : [];
+  });
+  root.replaceChildren(...sections);
+}
+
+function renderTicketIndicators(proposal) {
+  const steps=list(proposal.indicator_breakdown).filter(step=>Number.isFinite(step.points)&&step.points>0);
+  $("ticket-indicators").hidden=!steps.length;
+  $("ticket-indicator-points").replaceChildren(...steps.map(step=>badge(step.label+" +"+step.points.toLocaleString("en-US",{maximumFractionDigits:4}))));
+}
+
+async function resetIndicators() {
+  if (!await confirmAction("Reset signal rules?","All indicator weights, thresholds and switches will go back to their defaults.","Reset")) return;
+  try {
+    await post("/api/indicators/reset",{});
+    indicatorDrafts.clear();
+    indicatorSignature="";
+    notify("Signal rules reset");
+    await refresh();
+    renderIndicators();
+  } catch(error) { notify(error.message,true); }
+}
+
+$("integration-add").addEventListener("click",()=>openIntegration());
+$("integration-kind").addEventListener("change",()=>{
+  const kind=$("integration-kind").value;
+  const singleton=["telegram","sec_edgar","llm_provider"].includes(kind)&&list(snapshot?.integrations).find(row=>row.kind===kind);
+  if (singleton) openIntegration(singleton); else integrationFields();
+});
+$("integration-form").addEventListener("submit",saveIntegration);
+for (const id of ["integration-close","integration-cancel"]) {
+  $(id).addEventListener("click",()=>{if (!integrationSaving) $("integration-dialog").close();});
+}
+$("integration-dialog").addEventListener("cancel",event=>{if (integrationSaving) event.preventDefault();});
+$("integration-dialog").addEventListener("close",()=>$("integration-form").reset());
+for (const button of nodes("[data-integration-filter]")) {
+  button.addEventListener("click",()=>{
+    integrationFilter=button.dataset.integrationFilter;
+    selected("[data-integration-filter]","integrationFilter",integrationFilter);
+    renderIntegrations();
+  });
+}
+$("indicator-reset").addEventListener("click",resetIndicators);
+$("configure-indicators").addEventListener("click",()=>{
+  showView("settings");
+  $("indicator-settings").scrollIntoView({block:"start"});
+});
+function renderSettings() {
+  renderIntegrations();
+  renderIndicators();
+  const state = currentSettings();
+  $("engine-fields").disabled = !state || engineBusy;
+  $("settings-margin").disabled = !state;
+  const defaults = defaultMargin();
+  text("settings-margin", marginName(defaults.margin_mode) + " · " + defaults.leverage + "x ▾");
+  text("mode-description", {
+    MANUAL:"You review each idea before it can open a paper trade.",
+    AUTO:"Automatic paper trades use 1x. Choose leverage on a perpetual ticket you approve yourself.",
+    PAUSED:"New entries wait. Stops and exits for open trades still run.",
+  }[draftMode ?? state?.execution_mode] ?? "");
+  $("save-engine").disabled = !engineDirty || engineBusy || !state;
+  $("reset-engine").disabled = $("save-engine").disabled;
+  globalBadge("dirty",engineBusy ? "Saving" : engineDirty ? "Unsaved changes" : state ? "Saved" : "Waiting for settings",
+    engineDirty ? "amber" : "");
+  if (state) {
+    if (!engineDirty && !$("engine-form").contains(document.activeElement)) syncEngineInputs();
+    const {auto_trades_today: used, auto_max_daily_trades: cap} = state;
+    $("auto-meter").max = Math.max(1,cap);
+    $("auto-meter").value = used;
+    text("auto-usage",number(used,0)+" / "+number(cap,0)+" used today");
+  }
+  const account = snapshot.account;
+  text("guard-start",usd(account?.starting_balance_usd));
+  text("guard-dd",percent(account?.drawdown_pct));
+  text("guard-state",account?.halted_ts_ms ? "Halted · "+stamp(account.halted_ts_ms)
+    : Number.isFinite(account?.drawdown_pct) ? "Monitoring" : "—");
+  renderDiagnostics();
+}
+
+function updateEngineDraft() {
+  const state = currentSettings();
+  if (!state) return;
+  engineDirty = draftMode !== state.execution_mode || $("min-score").valueAsNumber !== state.auto_min_score
+    || $("max-auto").valueAsNumber !== state.auto_max_daily_trades || $("gap-chase").checked !== state.auto_allow_gap_chase;
+  renderSettings();
+}
+
+async function saveEngine(event) {
+  event.preventDefault();
+  if (!engineDirty || engineBusy || !$("engine-form").reportValidity() || !currentSettings()) return;
+  const payload = {execution_mode:draftMode, auto_min_score:$("min-score").valueAsNumber,
+    auto_max_daily_trades:$("max-auto").valueAsNumber, auto_allow_gap_chase:$("gap-chase").checked};
+  if (payload.execution_mode === "AUTO" && currentSettings().execution_mode !== "AUTO") {
+    const detail = "Minimum score: " + payload.auto_min_score + "\nDaily auto cap: " + payload.auto_max_daily_trades
+      + "\nGap chasing: " + (payload.auto_allow_gap_chase ? "Allowed" : "Blocked");
+    if (!await confirmAction("Enable automatic paper execution?",detail,"Enable AUTO")) return;
+  }
+  engineBusy = true;
+  renderSettings();
+  try {
+    const saved = await post("/api/settings/mode",payload);
+    snapshot.settings = saved;
+    engineDirty = false;
+    syncEngineInputs();
+    renderGlobal();
+    notify("Engine controls saved");
+    await refresh();
+  } catch (error) { notify("Save failed · " + error.message,true); }
+  finally { engineBusy=false;renderSettings(); }
+}
+
+function readPreferences() {
+  try {
+    const value = JSON.parse(localStorage.getItem(PAGE)) || {};
+    return { zone: value.zone === "PKT" ? "PKT" : "UTC", density: value.density === "compact" ? "compact" : "comfortable",
+      stale: Number.isInteger(value.stale) && value.stale>=1 && value.stale<=600 ? value.stale : 15,
+      chime: value.chime===true, notification: value.notification===true };
+  } catch { return {...fallbackPreferences}; }
+}
+
+function applyPreferences() {
+  $("pref-zone").value=preferences.zone;
+  $("pref-density").value=preferences.density;
+  $("pref-stale").value=preferences.stale;
+  $("pref-chime").checked=preferences.chime;
+  $("pref-notification").checked=preferences.notification;
+  document.body.dataset.density=preferences.density;
+  tick();
+  renderView();
+}
+
+function savePreferences(change) {
+  Object.assign(preferences,change);
+  try { localStorage.setItem(PAGE,JSON.stringify(preferences)); }
+  catch { notify("Preferences apply until this page closes"); }
+  applyPreferences();
+}
+
+async function chime() {
+  if (!await unlockSound()) return false;
+  const oscillator = sound.createOscillator();
+  const gain = sound.createGain();
+  const time = sound.currentTime;
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(620,time);
+  oscillator.frequency.setValueAtTime(780,time+.11);
+  gain.gain.setValueAtTime(.0001,time);
+  gain.gain.exponentialRampToValueAtTime(.065,time+.025);
+  gain.gain.exponentialRampToValueAtTime(.0001,time+.26);
+  oscillator.connect(gain).connect(sound.destination);
+  oscillator.start(time);
+  oscillator.stop(time+.28);
+  return true;
+}
+
+async function unlockSound() {
+  const Audio = window.AudioContext || window.webkitAudioContext;
+  if (!Audio) return false;
+  sound ??= new Audio();
+  if (sound.state !== "running") await sound.resume();
+  return sound.state === "running";
+}
+
+let seenProposals;
+function detectProposals(rows) {
+  if (!seenProposals) {
+    seenProposals = new Set(rows.map(row=>row.id));
+    return;
+  }
+  const added = rows.filter(row => row.status==="PENDING" && !seenProposals.has(row.id));
+  rows.forEach(row => seenProposals.add(row.id));
+  if (!added.length) return;
+  if (preferences.chime) chime().catch(()=>{});
+  if (preferences.notification && "Notification" in window && Notification.permission==="granted") {
+    try {
+      for (const row of added) new Notification("New paper proposal",{body:row.symbol+" "+row.direction});
+    } catch { /* The browser may disable notifications for the current window. */ }
+  }
+}
+
+function csvCell(value) {
+  if (value === undefined || value === null) return '""';
+  const raw = typeof value === "object" ? JSON.stringify(value) : String(value);
+  const quoted = typeof value === "string" && /^(?:\s*[=+\-@]|[\t\r\n])/.test(raw) ? "'"+raw : raw;
+  return '"'+quoted.replaceAll('"','""')+'"';
+}
+
+function downloadCSV(kind) {
+  if (!snapshot) return notify("No snapshot available to export",true);
+  const exports = {
+    closed:[list(snapshot.closed_positions),["id","symbol","direction","opened_ts_ms","closed_ts_ms","qty","entry_price","exit_price","margin_mode","leverage","margin_used_usd",
+      "exit_reason","gross_pnl_usd","fees_usd","funding_usd","net_pnl_usd"]],
+    proposals:[list(snapshot.proposals).filter(row=>row.status!=="PENDING"),
+      ["id","status","execution_origin","symbol","asset_class","direction","trigger_type","composite_score","created_ts_ms",
+        "decided_ts_ms","ref_price","stop_loss","take_profit","headline","rationale","decision_note","position_id"]],
+    audit:[list(snapshot.audit_log),["id","ts_ms","actor","event_type","entity_type","entity_id","summary","details"]],
+  };
+  const [rows,fields]=exports[kind];
+  const content=[fields,...rows.map(row=>fields.map(key=>row[key]))].map(row=>row.map(csvCell).join(",")).join("\r\n");
+  const url=URL.createObjectURL(new Blob(["\uFEFF"+content+"\r\n"],{type:"text/csv;charset=utf-8"}));
+  const link=document.createElement("a");
+  link.href=url;link.download="sentinel-"+kind+".csv";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),10000);
+}
+
+for (const button of nodes("[data-tab]")) button.addEventListener("click",()=>showView(button.dataset.tab));
+for (const button of nodes("[data-jump]")) button.addEventListener("click",()=> {
+  showView(button.dataset.jump);
+  $("tab-"+button.dataset.jump).focus();
+});
+window.addEventListener("hashchange",()=>showView(location.hash.slice(1),false));
+document.querySelector(".pill-nav").addEventListener("keydown",event=>{
+  const order = viewNames.indexOf(activeView);
+  const next = {ArrowLeft:(order+4)%5,ArrowRight:(order+1)%5,Home:0,End:4}[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  showView(viewNames[next]);
+  $("tab-"+activeView).focus();
+});
+document.addEventListener("keydown",event=>{
+  // Let the browser dismiss the topmost modal before handling ticket or desk shortcuts.
+  if ($("margin-modal").open || $("integration-dialog").open || $("manage-position-drawer").open) return;
+  if (event.key === "Escape" && $("order-ticket").open) {
+    event.preventDefault();
+    $("order-ticket").close();
+    return;
+  }
+  if (event.key === "Escape" && $("confirm-dialog").open) {
+    event.preventDefault();
+    $("confirm-dialog").close("cancel");
+    return;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || $("confirm-dialog").open || $("order-ticket").open
+      || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
+  if (/^[1-5]$/.test(event.key)) {
+    event.preventDefault();
+    showView(viewNames[Number(event.key)-1]);
+    $("tab-"+activeView).focus();
+  } else if (event.key === "/") {
+    const search = $("view-"+activeView).querySelector("[data-search]");
+    if (search) { event.preventDefault();search.focus(); }
+  } else if (lower(event.key) === "r") {
+    event.preventDefault();
+    refresh(true);
+  }
+});
+window.addEventListener("resize",()=>{ if (snapshot && activeView==="desk") renderChart(); });
+
+for (const button of nodes("[data-range]")) button.addEventListener("click",()=>{
+  curveRange=button.dataset.range;
+  selected("[data-range]","range",curveRange);
+  if (snapshot) renderChart();
+});
+for (const button of nodes("[data-proposal-view]")) button.addEventListener("click",()=>{
+  proposalView=button.dataset.proposalView;
+  selected("[data-proposal-view]","proposalView",proposalView);
+  if (snapshot) renderProposals();
+});
+for (const button of nodes("[data-proposal-filter]")) button.addEventListener("click",()=>{
+  proposalFilter=button.dataset.proposalFilter;
+  selected("[data-proposal-filter]","proposalFilter",proposalFilter);
+  if (snapshot) renderProposals();
+});
+$("proposal-search").addEventListener("input",()=>{ if (snapshot) renderProposals(); });
+$("proposal-sort").addEventListener("change",()=>{ if (snapshot) renderProposals(); });
+$("proposal-grid").addEventListener("focusout",()=>setTimeout(()=>{
+  if (snapshot && activeView==="proposals" && !$("proposal-grid").contains(document.activeElement)) renderProposals();
+},0));
+$("bulk-reject").addEventListener("click",bulkReject);
+$("ticket-margin").addEventListener("click", () => openMargin("ticket"));
+$("settings-margin").addEventListener("click", () => openMargin("settings"));
+$("margin-form").addEventListener("submit", saveMargin);
+$("margin-form").addEventListener("input", event => {
+  if (event.target !== $("margin-range")) renderMarginForm();
+});
+$("margin-range").addEventListener("input", event => changeMarginLeverage(sliderLeverage(event.target.valueAsNumber), false));
+$("margin-range").addEventListener("change", () => renderMarginForm());
+$("margin-range").addEventListener("keydown", event => {
+  const step = {ArrowLeft:-1, ArrowDown:-1, ArrowRight:1, ArrowUp:1}[event.key];
+  if (step) {
+    event.preventDefault();
+    changeMarginLeverage(sliderLeverage(event.target.valueAsNumber) + step);
+  }
+});
+$("margin-minus").addEventListener("click", () => changeMarginLeverage($("margin-leverage").valueAsNumber - 1));
+$("margin-plus").addEventListener("click", () => changeMarginLeverage($("margin-leverage").valueAsNumber + 1));
+for (const button of nodes("[data-leverage]")) {
+  button.addEventListener("click", () => changeMarginLeverage(Number(button.dataset.leverage)));
+}
+for (const id of ["margin-close", "margin-cancel"]) {
+  $(id).addEventListener("click", () => { if (!marginBusy) $("margin-modal").close(); });
+}
+$("margin-modal").addEventListener("cancel", event => { if (marginBusy) event.preventDefault(); });
+
+$("manage-close").addEventListener("click",()=>$("manage-position-drawer").close());
+$("manage-position-drawer").addEventListener("close",()=>{if (!$("manage-position-drawer").open) manageDraft=null;});
+$("manage-form").addEventListener("input",renderManage);
+$("manage-form").addEventListener("submit",event=>{
+  event.preventDefault();
+  if ($("manage-form").reportValidity()) saveProtection(protectionChanges());
+});
+$("manage-breakeven").addEventListener("click",()=>saveProtection({move_to_breakeven:true}));
+$("manage-slice").addEventListener("click",()=>{
+  const position=managedPosition();
+  if (position) closePosition(position,manageDraft.pct);
+});
+for (const button of nodes("[data-close-pct]")) button.addEventListener("click",()=>{
+  if (!manageDraft) return;
+  manageDraft.pct=Number(button.dataset.closePct);
+  renderManage();
+});
+for (const button of nodes("[data-trail-pct]")) button.addEventListener("click",()=>{
+  $("manage-trail").value=button.dataset.trailPct;
+  renderManage();
+});
+
+$("new-trade").addEventListener("click",()=>openManualTicket());
+$("manual-symbol").addEventListener("input",updateManualInstrument);
+$("manual-market").addEventListener("change",updateManualInstrument);
+$("manual-fetch").addEventListener("click",()=>fetchTicketPrice());
+for (const button of nodes("[data-manual-direction]")) {
+  button.addEventListener("click",()=>{
+    if (!manualOrder) return;
+    manualOrder.direction=button.dataset.manualDirection;
+    selected("[data-manual-direction]","manualDirection",manualOrder.direction);
+    renderTicket();
+  });
+}
+$("ticket-close").addEventListener("click",()=>$("order-ticket").close());
+$("order-ticket").addEventListener("close",()=>{
+  if (!$("order-ticket").open) {
+    ticketId=null;
+    manualOrder=null;
+  }
+});
+for (const button of nodes("[data-sizing]")) {
+  button.addEventListener("click", () => { updateTicketSizing(button.dataset.sizing); renderTicket(); });
+}
+$("ticket-form").addEventListener("input",()=>{
+  delete $("ticket-message").dataset.error;
+  renderTicket();
+});
+$("ticket-form").addEventListener("submit",async event=>{
+  event.preventDefault();
+  if (!renderTicket()) return;
+  if (manualOrder) {
+    const draft=manualOrder;
+    draft.busy=true;
+    renderTicket();
+    try {
+      const placed=await post("/api/orders/manual",{...ticketPayload(),symbol:draft.symbol,market_type:draft.market,
+        direction:draft.direction,sizing_mode:ticketSizing,trailing_stop_pct:$("manual-trail").valueAsNumber || null});
+      if (manualOrder===draft) $("order-ticket").close();
+      notify("Paper order #" + placed.id + " queued");
+      await refresh();
+    } catch(error) {
+      if (manualOrder===draft) $("ticket-message").dataset.error=error.message;
+    } finally {
+      draft.busy=false;
+      if (manualOrder===draft) renderTicket();
+    }
+    return;
+  }
+  const id=ticketId;
+  if (await decideProposal(id,"approve",ticketPayload()) && ticketId===id) $("order-ticket").close();
+});
+$("ticket-reject").addEventListener("click",async ()=>{
+  const id=ticketId;
+  if (await decideProposal(id,"reject",{note:$("ticket-note").value.trim()}) && ticketId===id) $("order-ticket").close();
+});
+
+for (const button of nodes("#equity-sort button")) button.addEventListener("click",()=>{
+  const key=button.dataset.key;
+  equitySort={key,ascending:equitySort.key===key ? !equitySort.ascending : key==="symbol" || key==="market_state"};
+  if (snapshot) renderMarkets();
+});
+for (const button of nodes("[data-news-filter]")) button.addEventListener("click",()=>{
+  newsFilter=button.dataset.newsFilter;
+  selected("[data-news-filter]","newsFilter",newsFilter);
+  if (snapshot) renderNews();
+});
+$("equity-search").addEventListener("input",()=>{
+  marketFilter = null;
+  if (snapshot) renderMarkets();
+});
+$("clear-market-filter").addEventListener("click",()=>{
+  marketFilter = null;
+  if (snapshot) renderMarkets();
+});
+$("mover-sort").addEventListener("change",()=>{ if (snapshot) renderMarkets(); });
+$("news-search").addEventListener("input",()=>{ if (snapshot) renderNews(); });
+$("audit-search").addEventListener("input",()=>{ if (snapshot) renderAudit(); });
+$("audit-actor").addEventListener("change",()=>{ if (snapshot) renderAudit(); });
+
+for (const button of nodes("[data-mode]")) button.addEventListener("click",()=>{
+  draftMode=button.dataset.mode;
+  selected("[data-mode]","mode",draftMode);
+  updateEngineDraft();
+});
+$("min-score-range").addEventListener("input",()=>{
+  $("min-score").value=$("min-score-range").value;
+  updateEngineDraft();
+});
+$("min-score").addEventListener("input",()=>{
+  if ($("min-score").validity.valid) $("min-score-range").value=$("min-score").value;
+  updateEngineDraft();
+});
+$("max-auto").addEventListener("input",updateEngineDraft);
+$("gap-chase").addEventListener("change",updateEngineDraft);
+$("engine-form").addEventListener("submit",saveEngine);
+$("reset-engine").addEventListener("click",()=>{
+  engineDirty=false;
+  syncEngineInputs();
+  renderSettings();
+});
+
+$("clock").addEventListener("click",()=>savePreferences({zone:preferences.zone==="UTC" ? "PKT" : "UTC"}));
+$("pref-zone").addEventListener("change",event=>savePreferences({zone:event.target.value}));
+$("pref-density").addEventListener("change",event=>savePreferences({density:event.target.value}));
+$("pref-stale").addEventListener("change",event=>{
+  if (!event.target.reportValidity() || !Number.isInteger(event.target.valueAsNumber)) return applyPreferences();
+  savePreferences({stale:event.target.valueAsNumber});
+});
+$("pref-chime").addEventListener("change",event=>{
+  if (event.target.checked) unlockSound().catch(()=>{});
+  savePreferences({chime:event.target.checked});
+});
+$("test-chime").addEventListener("click",async ()=>{
+  try { if (await chime()) notify("Test chime played"); }
+  catch { notify("Audio unavailable in this browser",true); }
+});
+$("pref-notification").addEventListener("change",async event=>{
+  if (!event.target.checked) return savePreferences({notification:false});
+  try {
+    const allowed="Notification" in window && await Notification.requestPermission()==="granted";
+    savePreferences({notification:allowed});
+    if (!allowed) notify("Browser notification permission was not granted",true);
+  } catch {
+    savePreferences({notification:false});
+    notify("Browser notifications unavailable",true);
+  }
+});
+for (const button of nodes("[data-export]")) button.addEventListener("click",()=>downloadCSV(button.dataset.export));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) revalidate(); });
+window.addEventListener("online", revalidate);
+$("force-sync").addEventListener("click",()=>refresh(true));
+
+applyPreferences();
+showView(viewNames.includes(location.hash.slice(1)) ? location.hash.slice(1) : "desk",false);
+setInterval(() => { watchStream(); tick(); },1000);
+connect();

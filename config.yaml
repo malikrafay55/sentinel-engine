@@ -1,0 +1,136 @@
+database: data/sentinel.db
+auto_execute_v1: false
+mover_exclude_symbols: [SOXLUSDT, KORUUSDT, SPCXUSDT, SKHYNIXUSDT, TQQQUSDT, SQQQUSDT]
+radar:
+  enabled: true
+  sec_user_agent: null # Set SEC_USER_AGENT in the service's .env to an app name and contact email.
+web:
+  host: 127.0.0.1
+  port: 8787
+logs:
+  path: logs/ingestion.log
+  file_mib: 10
+  backups: 4
+retention:
+  crypto_days: 7
+  macro_days: 30
+  news_days: 30
+  minimum_free_gib: 5
+  interval_sec: 60
+crypto:
+  symbols: [BTCUSDT, ETHUSDT, SOLUSDT]
+  write_interval_sec: 1
+  idle_timeout_sec: 20
+  mark_ttl_sec: 10
+  reconnect_max_sec: 30
+  spot_url: 'wss://stream.binance.com:443/stream'
+  perp_url: 'wss://fstream.binance.com/public/stream'
+  mark_url: 'wss://fstream.binance.com/market/stream'
+macro:
+  poll_sec: 300
+  urls:
+    - 'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
+    - 'https://query2.finance.yahoo.com/v8/finance/chart/{symbol}'
+  symbols:
+    '^GSPC': index
+    '^NDX': index
+    'CL=F': commodity
+    'GC=F': commodity
+    'DX-Y.NYB': fx
+    '^VIX': vol
+news:
+  poll_sec: 60
+  max_entries_per_feed: 120
+  feeds:
+    Federal Reserve: 'https://www.federalreserve.gov/feeds/press_all.xml'
+    EIA Today in Energy: 'https://www.eia.gov/rss/todayinenergy.xml'
+    CNBC Top News: 'https://www.cnbc.com/id/100003114/device/rss/rss.html'
+    CNBC Markets: 'https://www.cnbc.com/id/15839135/device/rss/rss.html'
+    CNBC Tech: 'https://www.cnbc.com/id/19854910/device/rss/rss.html'
+    Cointelegraph: 'https://cointelegraph.com/rss'
+bars:
+  spot_url: 'https://api.binance.com/api/v3/klines'
+  perp_url: 'https://fapi.binance.com/fapi/v1/klines'
+  warmup_bars: 200
+  retain_per_series: 500
+  poll_sec: 10
+regime:
+  poll_sec: 60
+  macro_stale_sec: 21600
+  spx_move_pct: 0.50
+  vix_risk_off: 28
+  vix_risk_on_max: 22
+  oil_risk_off_pct: 2.0
+  dxy_risk_off_pct: 0.60
+  atr_period: 14
+  atr_low_pct: 0.40
+  atr_high_pct: 1.50
+  # NYSE core market holiday and early close overrides, 2026–2028.
+  holidays:
+    - '2026-01-01'
+    - '2026-01-19'
+    - '2026-02-16'
+    - '2026-04-03'
+    - '2026-05-25'
+    - '2026-06-19'
+    - '2026-07-03'
+    - '2026-09-07'
+    - '2026-11-26'
+    - '2026-12-25'
+    - '2027-01-01'
+    - '2027-01-18'
+    - '2027-02-15'
+    - '2027-03-26'
+    - '2027-05-31'
+    - '2027-06-18'
+    - '2027-07-05'
+    - '2027-09-06'
+    - '2027-11-25'
+    - '2027-12-24'
+    - '2028-01-17'
+    - '2028-02-21'
+    - '2028-04-14'
+    - '2028-05-29'
+    - '2028-06-19'
+    - '2028-07-04'
+    - '2028-09-04'
+    - '2028-11-23'
+    - '2028-12-25'
+  early_closes: ['2026-11-27', '2026-12-24', '2027-11-26', '2028-07-03', '2028-11-24']
+strategies:
+  macro_trend_v1:
+    market_type: spot
+    ema_fast: 9
+    ema_slow: 21
+    rsi_period: 14
+    rsi_pullback_min: 42
+    rsi_pullback_max: 62
+    atr_period: 14
+    stop_atr: 1.5
+    reward_risk: 2.0
+    vix_long_block: 28
+    cooldown_sec: 3600
+  funding_snapback_v1:
+    market_type: perp
+    extreme_rate: 0.0005
+    rsi_period: 14
+    rsi_overbought: 60
+    rsi_oversold: 40
+    atr_period: 14
+    stop_atr_15m: 0.8
+    stop_atr_1h_floor: 0.25
+    reward_risk: 1.5
+    cooldown_sec: 1800
+paper:
+  starting_balance_usd: 10000.00
+  slippage_bps: 2
+  taker_fee_bps: {spot: 10, perp: 5}
+  max_risk_pct: 1.0
+  max_position_notional_x: 1.0
+  max_portfolio_notional_x: 1.0
+  max_open_positions: 3
+  max_drawdown_pct: 15.0
+  max_quote_age_ms: 3000
+  signal_window_ms: 90000
+  max_funding_age_ms: 15000
+  ledger_mark_sec: 60

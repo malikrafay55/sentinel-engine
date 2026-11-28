@@ -1,0 +1,17 @@
+[Unit]
+Description=Sentinel paper trading desk API & UI
+
+[Service]
+Type=exec
+WorkingDirectory=%h/sentinel-engine
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/sentinel-engine/.venv/bin/python -m sentinel --web
+Restart=on-failure
+RestartSec=5
+MemoryAccounting=yes
+MemoryMax=150M
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

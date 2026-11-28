@@ -1,0 +1,601 @@
+import asyncio
+import hashlib
+import json
+import logging
+import sqlite3
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+from aiohttp import ClientSession, ClientTimeout, web
+
+from .calendar import calendar_status
+from .desk import (Conflict, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
+                   instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
+from .integrations import (active_symbols, audit_management, credentials_for, edit_integration, get_row, legacy_env,
+                           read_secrets, secrets_path, snapshot_integrations, test_connection)
+from .models import utc_ms
+from .outcomes import outcome_summary
+from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote
+from .paper import MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, has_active_desk, margin_metrics, records, transaction
+from .signal_rules import indicator_change, indicator_views, recorded_breakdown
+from .status import snapshot as paper_snapshot, trade_stats
+
+LOG = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parents[1] / "web"
+POSITION = (
+    "id,signal_id,strategy_name,strategy_version,symbol,venue,market_type,direction,status,"
+    "qty,entry_price,stop_loss,take_profit,opened_ts_ms,closed_ts_ms,exit_price,exit_reason,"
+    "gross_pnl_usd,fees_usd,funding_usd,net_pnl_usd,unrealized_pnl_usd"
+)
+SIGNAL = (
+    "id,ts_ms,strategy_name,strategy_version,symbol,venue,market_type,direction,status,"
+    "entry_ref_price,stop_loss,take_profit,confidence,rationale,regime_snapshot_id,"
+    "rejection_reason,trigger_close_ts_ms"
+)
+LEGACY_CRYPTO = "symbol,venue,market_type,bid,ask,spread_bps,funding_rate,mark_price,received_ts_ms,is_delayed"
+CRYPTO = LEGACY_CRYPTO + ",bid_size,ask_size,source_ts_ms"
+MACRO = "symbol,asset_class,source,price,change_pct,is_delayed,staleness_sec,source_ts_ms,received_ts_ms"
+CACHE_HEADERS = {"Cache-Control": "no-cache"}
+
+
+def read_only(path, query):
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA query_only=ON")
+        deadline = time.monotonic() + 1.5
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.execute("BEGIN")
+        return query(db)
+
+
+def rows(db, sql, params=()):
+    return [dict(row) for row in records(db, sql, params)]
+
+
+def indexed_values(db, table, column, symbol=None):
+    # Jump between groups using the leading columns of the Phase 1 indexes.
+    # Identifiers are fixed by the two callers, never supplied by HTTP.
+    prefix = "symbol=? AND " if symbol is not None else ""
+    bound = (symbol,) if symbol is not None else ()
+    item = db.execute(f"""
+        SELECT {column} FROM {table} WHERE {prefix}{column} IS NOT NULL
+        ORDER BY {column} LIMIT 1
+    """, bound).fetchone()
+    while item:
+        yield item[0]
+        item = db.execute(f"""
+            SELECT {column} FROM {table} WHERE {prefix}{column}>?
+            ORDER BY {column} LIMIT 1
+        """, (*bound, item[0])).fetchone()
+
+
+def market_tape(db, *, include_depth=False, now=None):
+    deltas = {}
+    if now is not None and db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='core_perp_deltas'").fetchone():
+        deltas = dict(db.execute(
+            "SELECT symbol,day_change_pct FROM core_perp_deltas WHERE received_ts_ms BETWEEN ? AND ?",
+            (now - 120_000, now),
+        ))
+    columns = CRYPTO if include_depth else LEGACY_CRYPTO
+    crypto = []
+    for symbol in indexed_values(db, "crypto_quotes", "symbol"):
+        venues = list(indexed_values(db, "crypto_quotes", "venue", symbol))
+        for market in ("perp", "spot"):
+            candidates = [
+                row for venue in venues for row in rows(db, f"""
+                    SELECT id,{columns} FROM crypto_quotes
+                    WHERE symbol=? AND venue=? AND market_type=?
+                    ORDER BY received_ts_ms DESC,id DESC LIMIT 1
+                """, (symbol, venue, market))
+            ]
+            if candidates:
+                latest = max(candidates, key=lambda row: (row["received_ts_ms"], row["id"]))
+                latest.pop("id")
+                if symbol in deltas:
+                    latest["day_change_pct"] = deltas[symbol]
+                crypto.append(latest)
+    macro = []
+    for symbol in indexed_values(db, "macro_quotes", "symbol"):
+        candidates = [
+            row for source in indexed_values(db, "macro_quotes", "source", symbol)
+            for row in rows(db, f"""
+                SELECT id,{MACRO} FROM macro_quotes WHERE symbol=? AND source=?
+                ORDER BY received_ts_ms DESC,id DESC LIMIT 1
+            """, (symbol, source))
+        ]
+        if candidates:
+            latest = max(candidates, key=lambda row: (row["received_ts_ms"], row["id"]))
+            latest.pop("id")
+            macro.append(latest)
+    return {"crypto": crypto, "macro": macro}
+
+
+def equity_curve(db, now=None):
+    cutoff = (utc_ms() if now is None else now) - 86_400_000
+    # Spend the point budget on marks only. Retain every discrete event even
+    # when the event count alone eventually exceeds the normal payload budget.
+    return rows(db, """
+        WITH events AS MATERIALIZED (
+            SELECT id,ts_ms,event_type,balance_usd,equity_usd,drawdown_pct
+            FROM paper_equity_ledger WHERE event_type<>'MARK'
+        ), mark_buckets AS (
+            SELECT MAX(ts_ms) AS latest
+            FROM paper_equity_ledger WHERE event_type='MARK'
+            GROUP BY ts_ms>=?, ts_ms / CASE WHEN ts_ms>=? THEN 900000 ELSE 3600000 END
+            ORDER BY latest DESC
+            LIMIT (SELECT MAX(0,720-count(*)) FROM events)
+        ), curve AS (
+            SELECT * FROM events
+            UNION ALL
+            SELECT l.id,l.ts_ms,l.event_type,l.balance_usd,l.equity_usd,l.drawdown_pct
+            FROM mark_buckets h JOIN paper_equity_ledger l ON l.id=(
+                SELECT MAX(id) FROM paper_equity_ledger WHERE event_type='MARK' AND ts_ms=h.latest
+            )
+        )
+        SELECT ts_ms,event_type,balance_usd,equity_usd,drawdown_pct
+        FROM curve ORDER BY ts_ms,id
+    """, (cutoff, cutoff))
+
+
+def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays=()):
+    paper = paper_snapshot(db, signal_limit=0)
+    account = {
+        name: (paper["account"] or {}).get(name) for name in (
+            "starting_balance_usd", "balance_usd", "equity_usd", "peak_equity_usd",
+            "drawdown_pct", "max_drawdown_pct", "halted_ts_ms",
+        )
+    }
+    recent = trade_stats(db, now - 86_400_000 + 1, now)
+    total = trade_stats(db, 0, now)
+    account["scorecard"] = {
+        "trades_24h": recent["trades"], "trades_total": total["trades"],
+        "win_rate_pct": total["win_rate_pct"], "profit_factor": total["profit_factor"],
+        "net_pnl_24h_usd": recent["net_pnl_usd"], "net_pnl_total_usd": total["net_pnl_usd"],
+    }
+    regimes = rows(db, """
+        SELECT macro_state,vol_state,spx_change_pct,oil_change_pct,vix_level,dxy_change_pct,
+               recent_macro_news_count,ts_ms,details_json
+        FROM regime_snapshots ORDER BY ts_ms DESC,id DESC LIMIT 1
+    """)
+    regime = regimes[0] if regimes else None
+    if regime is not None:
+        regime["details"] = json.loads(regime.pop("details_json"))
+    news = rows(db, """
+        SELECT title,source,url,published_ts_ms,received_ts_ms,tags_json
+        FROM news_items ORDER BY published_ts_ms DESC,id DESC LIMIT 30
+    """)
+    for story in news:
+        story["tags"] = json.loads(story.pop("tags_json"))
+    has_radar = bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_settings'").fetchone())
+    has_leverage = has_radar and bool(db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='proposal_outcomes'").fetchone())
+    active_desk = has_active_desk(db)
+    trade_columns = POSITION
+    if active_desk:
+        trade_columns += ",trailing_stop_pct,peak_favorable_price,realized_partial_pnl_usd"
+    if has_leverage:
+        trade_columns += ",margin_mode,leverage,margin_used_usd,liquidation_price"
+    if has_radar:
+        trade_columns += """, (SELECT l.equity_usd FROM paper_equity_ledger l
+            WHERE l.ts_ms=p.opened_ts_ms AND l.position_id=p.id AND l.event_type='OPEN'
+            ORDER BY l.id LIMIT 1) AS equity_at_open_usd"""
+    position_columns = trade_columns
+    if has_radar:
+        position_columns += """, EXISTS(SELECT 1 FROM position_close_requests r
+            WHERE r.position_id=p.id AND r.status='CLOSE_REQUESTED') AS close_requested"""
+    dashboard = {
+        "server_ts_ms": now, "account": account, "regime": regime,
+        "market_tape": market_tape(db, include_depth=has_radar, now=now),
+        "open_positions": rows(db, f"SELECT {position_columns} FROM paper_positions p WHERE status='OPEN' ORDER BY id"),
+        "closed_positions": rows(db, f"""
+            SELECT {trade_columns} FROM paper_positions p WHERE status='CLOSED'
+            ORDER BY closed_ts_ms DESC,id DESC LIMIT 50
+        """),
+        "signals": rows(db, f"SELECT {SIGNAL} FROM signals ORDER BY ts_ms DESC,id DESC LIMIT 50"),
+        "equity_curve": equity_curve(db, now),
+        "news": news, "feed_health": paper["feed_health"],
+    }
+    if not has_radar:
+        return dashboard
+    for position in dashboard["open_positions"]:
+        position["close_requested"] = bool(position["close_requested"])
+        if active_desk:
+            position["partials"] = rows(db, """
+                SELECT id,ts_ms,close_pct,qty_closed,exit_price,net_pnl_usd FROM position_partials
+                WHERE position_id=? ORDER BY ts_ms DESC,id DESC LIMIT 30
+            """, (position["id"],))
+    limits = {key: (paper_config or {}).get(key, default) for key, default in PAPER_LIMIT_DEFAULTS.items()}
+    limits["taker_fee_bps"] = {**limits["taker_fee_bps"], "equity_sim": 0.0}
+    dashboard["paper_limits"] = limits
+    dashboard["settings"] = settings(db, now)
+    if has_leverage:
+        account["scorecard"].update(wins=total["wins"], losses=total["losses"])
+        limits["maintenance_margin_rate"] = MAINTENANCE_MARGIN_RATE
+        prices = {(q["symbol"], q["venue"]): q["mark_price"] or (q["bid"] + q["ask"]) / 2
+                  for q in dashboard["market_tape"]["crypto"] if q["market_type"] == "perp" and not q["is_delayed"]}
+        dashboard["account"].update(margin_metrics(dashboard["open_positions"], prices, dashboard["account"]["equity_usd"]))
+        dashboard["outcome_summary"] = outcome_summary(db)
+        scan = rows(db, "SELECT ts_ms,checked_count,candidates_count FROM radar_scans ORDER BY ts_ms DESC,id DESC LIMIT 1")
+        dashboard["last_scan"] = scan[0] if scan else None
+        dashboard["proposal_mover_quotes"] = rows(db, """
+            SELECT m.symbol,m.price,m.received_ts_ms FROM radar_crypto_movers m
+            WHERE EXISTS (SELECT 1 FROM trade_proposals p WHERE p.symbol=m.symbol
+                          AND p.market_type='perp' AND p.status='PENDING')
+               OR EXISTS (SELECT 1 FROM paper_positions p WHERE p.symbol=m.symbol
+                          AND p.market_type='perp' AND p.status='OPEN')
+            ORDER BY m.symbol
+        """)
+    watchlist = active_symbols(db, "equity_watchlist", CORE)
+    dashboard["equity_tape"] = [
+        {**quote, "is_watchlist": symbol in watchlist} for symbol in indexed_values(db, "equity_quotes", "symbol")
+        for quote in rows(db, """
+            SELECT * FROM equity_quotes WHERE symbol=? ORDER BY received_ts_ms DESC,id DESC LIMIT 1
+        """, (symbol,))
+    ]
+    dashboard["crypto_movers"] = rows(db, """
+        SELECT * FROM radar_crypto_movers WHERE received_ts_ms>=? AND abs(day_change_pct)>=4
+        ORDER BY abs(day_change_pct) DESC,symbol LIMIT 10
+    """, (now-120_000,))
+    dashboard["proposals"] = rows(db, """
+        SELECT * FROM trade_proposals WHERE status='PENDING' ORDER BY created_ts_ms DESC,id DESC
+    """) + rows(db, """
+        SELECT * FROM trade_proposals WHERE status<>'PENDING' ORDER BY decided_ts_ms DESC,id DESC LIMIT 50
+    """)
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='integrations'").fetchone():
+        dashboard["integrations"] = snapshot_integrations(db, secret_file) if secret_file else []
+        dashboard["indicators"] = indicator_views(db)
+        guard = next(row for row in dashboard["indicators"] if row["key"] == "macro_event_guard")
+        dashboard["macro_calendar"] = calendar_status(now, guard["params"]["window_minutes"], holidays=holidays)
+        for proposal in dashboard["proposals"]:
+            detail = db.execute("""
+                SELECT details_json FROM audit_log
+                WHERE entity_id=? AND entity_type='proposal' AND event_type='PROPOSAL_CREATED'
+                ORDER BY id DESC LIMIT 1
+            """, (proposal["id"],)).fetchone()
+            proposal["indicator_breakdown"] = recorded_breakdown(json.loads(detail[0]), proposal["composite_score"]) if detail else []
+    dashboard["audit_log"] = rows(db, "SELECT * FROM audit_log WHERE event_type <> 'TECHNICAL_SCAN' ORDER BY id DESC LIMIT 100")
+    for event in dashboard["audit_log"]:
+        event["details"] = json.loads(event.pop("details_json"))
+    return dashboard
+
+
+def write_control(path, action, ident, payload, *, paper_config=None, quote=None):
+    limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {})}
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw", uri=True, timeout=5)) as db:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA foreign_keys=ON")
+        if action == "manual":
+            return submit_manual(db, utc_ms(), payload, quote, limits)
+        return control(db, utc_ms(), action, ident, payload, max_risk_pct=limits["max_risk_pct"],
+                       max_open_positions=limits["max_open_positions"], paper_config=limits)
+
+
+def manage(path, action, key, payload):
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw", uri=True, timeout=5)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        if action.startswith("indicator_"):
+            return indicator_change(db, action.removeprefix("indicator_"), key, payload)
+        return edit_integration(db, secrets_path(path), action, key, payload)
+
+
+def test_inputs(path, ident):
+    return read_only(path, lambda db: dict(get_row(db, ident)))
+
+
+def save_test_result(path, row, state, message):
+    now = utc_ms()
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=rw", uri=True, timeout=5)) as db, transaction(db):
+        if dict(get_row(db, row["id"])) != row:
+            raise Conflict("The integration changed while it was being tested. Try again.")
+        db.execute("""
+            UPDATE integrations SET last_status=?,last_tested_ts_ms=?,last_error=? WHERE id=?
+        """, (state, now, None if state == "ok" else message, row["id"]))
+        audit_management(db, now, "INTEGRATION_TESTED", "integration", row["id"], "Integration tested",
+                         {"kind": row["kind"], "status": state})
+    return {"status": state, "message": message, "last_tested_ts_ms": now}
+
+
+def encode(data):
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+@dataclass(frozen=True)
+class Frame:
+    tag: str
+    body: bytes
+
+    @classmethod
+    def from_state(cls, data):
+        state = {key: value for key, value in data.items() if key != "server_ts_ms"}
+        return cls(hashlib.sha256(encode(state)).hexdigest(), encode(data))
+
+    def sse(self):
+        return f"id: {self.tag}\nevent: snapshot\ndata: ".encode() + self.body + b"\n\n"
+
+
+def json_response(request, frame, status=200):
+    headers = {**CACHE_HEADERS, "ETag": f'W/"{frame.tag}"'}
+    if status == 200 and any(tag.value in (frame.tag, "*") for tag in request.if_none_match or ()):
+        return web.Response(status=304, headers=headers, content_type="application/json")
+    return web.Response(body=frame.body, status=status, headers=headers, content_type="application/json")
+
+
+def database_health(db):
+    # Touch the actual schema to distinguish a missing or unreadable DB from a process ping.
+    db.execute("SELECT 1 FROM feed_health LIMIT 1").fetchone()
+
+
+class SnapshotHub:
+    def __init__(self, database, poll_sec, heartbeat_sec, max_clients, paper_config=None, *, holidays=()):
+        self.database = database
+        self.poll_sec = poll_sec
+        self.heartbeat_sec = heartbeat_sec
+        self.paper_config = paper_config
+        self.holidays = holidays
+        self.max_clients = max_clients
+        self.clients = 0
+        self.frame = None
+        self.changed = asyncio.Event()
+        self.wake = asyncio.Event()
+        self.closing = False
+        self.readers = {}
+
+    async def read(self, key, query):
+        task = self.readers.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(read_only, self.database, query))
+            task.add_done_callback(lambda result: result.exception() if not result.cancelled() else None)
+            self.readers[key] = task
+        return await asyncio.shield(task)
+
+    async def snapshot(self):
+        return await self.read("snapshot", lambda db: Frame.from_state(dashboard_snapshot(
+            db, utc_ms(), self.paper_config, secrets_path(self.database), holidays=self.holidays)))
+
+    def publish(self, frame):
+        if self.frame is None or self.frame.tag != frame.tag:
+            self.frame = frame
+            self.changed.set()
+            self.changed = asyncio.Event()
+
+    async def poll(self):
+        had_error = False
+        while True:
+            await self.wake.wait()
+            try:
+                self.publish(await self.snapshot())
+                had_error = False
+            except (sqlite3.Error, OSError, ValueError):
+                if not had_error:
+                    LOG.warning("SSE snapshot read unavailable")
+                    had_error = True
+            await asyncio.sleep(self.poll_sec)
+
+    async def api_snapshot(self, request):
+        try:
+            return json_response(request, await self.snapshot())
+        except (sqlite3.Error, OSError, ValueError):
+            return json_response(request, Frame.from_state(
+                {"status": "unavailable", "db_readable": False, "server_ts_ms": utc_ms()}), 503)
+
+    async def health(self, request):
+        try:
+            await self.read("health", database_health)
+            available = True
+        except (sqlite3.Error, OSError):
+            available = False
+        frame = Frame.from_state({
+            "status": "ok" if available else "unavailable",
+            "db_readable": available, "server_ts_ms": utc_ms(),
+        })
+        return json_response(request, frame, 200 if available else 503)
+
+    async def stream(self, request):
+        if self.clients >= self.max_clients or self.closing:
+            return web.Response(status=503, text="SSE capacity reached",
+                                headers={**CACHE_HEADERS, "Retry-After": "5"})
+        self.clients += 1
+        if self.clients == 1:
+            self.frame = None
+            self.wake.set()
+        response = web.StreamResponse(headers={**CACHE_HEADERS,
+            "Content-Type": "text/event-stream", "X-Accel-Buffering": "no"})
+        loop = asyncio.get_running_loop()
+        last = request.headers.get("Last-Event-ID")
+        heartbeat = loop.time() + self.heartbeat_sec
+        try:
+            await response.prepare(request)
+            while not self.closing and request.transport and not request.transport.is_closing():
+                current, changed = self.frame, self.changed
+                if current and current.tag != last:
+                    await asyncio.wait_for(response.write(current.sse()), timeout=3)
+                    last = current.tag
+                remaining = heartbeat - loop.time()
+                if remaining <= 0:
+                    frame = b"event: heartbeat\ndata: " + encode({"server_ts_ms": utc_ms()}) + b"\n\n"
+                    await asyncio.wait_for(response.write(frame), timeout=3)
+                    heartbeat = loop.time() + self.heartbeat_sec
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=min(1, max(0, heartbeat - loop.time())))
+                except TimeoutError:
+                    pass
+        except TimeoutError:
+            if request.transport is not None:
+                request.transport.close()
+            response.force_close()
+        except ConnectionError:
+            response.force_close()
+        finally:
+            self.clients -= 1
+            if not self.clients:
+                self.wake.clear()
+        return response
+
+
+def check_loopback(request, *, require_origin=False, require_action=False):
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    origin, host = request.headers.get("Origin"), request.host
+    if (not peer or peer[0] != "127.0.0.1" or host.split(":", 1)[0] not in {"127.0.0.1", "localhost"}
+            or ((require_origin or origin) and origin != f"http://{host}")
+            or request.headers.get("Sec-Fetch-Site") == "cross-site"
+            or (require_action and request.headers.get("X-Sentinel-Action") != "1")):
+        raise web.HTTPForbidden(reason="loopback request and same origin required")
+
+
+def lookup_saved_order_quote(db, symbol, market, now, core, max_age):
+    if market == "equity_sim":
+        row = equity_sample(db, symbol)
+        return equity_order_quote(row) if equity_is_fresh(row, now) else None
+    if symbol not in core and (market == "spot" or not db.execute("""
+        SELECT 1 FROM radar_crypto_movers WHERE symbol=? AND received_ts_ms BETWEEN ? AND ?
+    """, (symbol, now - 120_000, now)).fetchone()):
+        raise ValueError("Choose a core crypto symbol or a currently scanned perpetual.")
+    quote = persisted_crypto_quote(db, symbol, market, "binance", now, max_age)
+    return OrderQuote(quote) if quote else None
+
+
+def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_clients=10, paper_config=None,
+               integration_config=None):
+    holidays = (integration_config or {}).get("regime", {}).get("holidays", ())
+    hub = SnapshotHub(database, poll_sec, heartbeat_sec, max_clients, paper_config, holidays=holidays)
+    root = Path(static_root).resolve()
+    config = integration_config or {}
+    core = frozenset(config.get("crypto", {}).get("symbols", CORE_PERPS))
+    max_age = (paper_config or {}).get("max_quote_age_ms", PAPER_LIMIT_DEFAULTS["max_quote_age_ms"])
+    quote_limit = asyncio.Semaphore(3)
+
+    async def order_quote(symbol, market):
+        sample = await asyncio.to_thread(read_only, database, lambda db: lookup_saved_order_quote(
+            db, symbol, market, utc_ms(), core, max_age))
+        if sample or market == "spot":
+            return sample
+        urls = config.get("macro", {}).get("urls", ())
+        if market == "equity_sim" and not urls:
+            return None
+        try:
+            async with asyncio.timeout(5):
+                async with quote_limit, ClientSession(timeout=ClientTimeout(total=5), trust_env=False) as session:
+                    if market == "equity_sim":
+                        equity = await fetch_equity(session, urls, symbol)
+                        return equity_order_quote(equity)
+                    quote, _ = await fetch_live_perp_quote(session, symbol)
+                    return OrderQuote(quote)
+        except (*FEED_ERRORS, TimeoutError):
+            return None
+
+    async def quote_endpoint(request):
+        check_loopback(request)
+        try:
+            symbol, market = instrument(request.query.get("symbol"), request.query.get("market_type"))
+            sample = await order_quote(symbol, market)
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400, headers={"Cache-Control": "no-store"})
+        except sqlite3.OperationalError:
+            return web.json_response({"error": "Quote database temporarily unavailable."}, status=503)
+        if sample is None:
+            return web.json_response({"error": "No fresh price is available for this symbol."}, status=409,
+                                     headers={"Cache-Control": "no-store"})
+        return web.json_response(sample.view(), headers={"Cache-Control": "no-store"})
+
+    async def serve_static(request):
+        requested = request.match_info.get("path") or "index.html"
+        parts = requested.split("/")
+        if parts[0] == "api" or any(not part or part.startswith(".") or "\\" in part for part in parts):
+            raise web.HTTPNotFound(headers=CACHE_HEADERS)
+        try:
+            file = (root / requested).resolve(strict=True)
+            if (not file.is_relative_to(root) or not file.is_file()
+                    or any(Path(str(file) + suffix).is_symlink() for suffix in (".br", ".gz"))):
+                raise web.HTTPNotFound(headers=CACHE_HEADERS)
+        except (OSError, RuntimeError, ValueError):
+            raise web.HTTPNotFound(headers=CACHE_HEADERS) from None
+        return web.FileResponse(file, headers=CACHE_HEADERS)
+
+    async def background(app):
+        worker = asyncio.create_task(hub.poll())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def shutdown(app):
+        hub.closing = True
+        hub.changed.set()
+
+    def action_handler(action, *, management=False):
+        async def handle(request):
+            check_loopback(request, require_origin=management or action in {"modify", "manual"}, require_action=True)
+            if request.content_type != "application/json":
+                raise web.HTTPUnsupportedMediaType(reason="application/json required")
+            try:
+                payload = await request.json()
+                raw_id = request.match_info.get("id", "0")
+                ident = int(raw_id)
+                if not 0 <= ident < 2**63:
+                    raise ValueError("invalid id")
+                if action == "close" and isinstance(payload, dict) and "close_pct" in payload:
+                    check_loopback(request, require_origin=True, require_action=True)
+                if action == "manual":
+                    symbol, market = manual_instrument(payload)
+                    quote = await order_quote(symbol, market)
+                    result = await asyncio.to_thread(write_control, database, action, ident, payload,
+                                                     paper_config=paper_config, quote=quote)
+                elif management and action == "test":
+                    if payload != {}:
+                        raise ValueError("Expected an empty request.")
+                    row = await asyncio.to_thread(test_inputs, database, ident)
+                    file = secrets_path(database)
+                    values, env = await asyncio.to_thread(lambda: (read_secrets(file), legacy_env(file)))
+                    credentials = credentials_for(row, values, env)
+                    state, message = await test_connection(row, credentials, integration_config or {})
+                    result = await asyncio.to_thread(save_test_result, database, row, state, message)
+                elif management:
+                    key = request.match_info.get("key", ident if "id" in request.match_info else None)
+                    result = await asyncio.to_thread(manage, database, action, key, payload)
+                else:
+                    result = await asyncio.to_thread(write_control, database, action, ident, payload, paper_config=paper_config)
+            except Conflict as error:
+                return web.json_response({"error": str(error)}, status=409)
+            except KeyError as error:
+                return web.json_response({"error": error.args[0]}, status=404)
+            except (ValueError, TypeError) as error:
+                return web.json_response({"error": str(error)}, status=400)
+            except sqlite3.OperationalError:
+                return web.json_response({"error": "control database temporarily unavailable"}, status=503)
+            return web.json_response(result, status=202 if action == "close" else 201 if action in {"add", "manual"} else 200)
+        return handle
+
+    app = web.Application(client_max_size=8192)
+    app.cleanup_ctx.append(background)
+    app.on_shutdown.append(shutdown)
+    app.router.add_get("/api/snapshot", hub.api_snapshot)
+    app.router.add_get("/api/state", hub.api_snapshot)
+    app.router.add_get("/api/health", hub.health)
+    app.router.add_get("/api/stream", hub.stream, allow_head=False)
+    app.router.add_get("/stream", hub.stream, allow_head=False)
+    app.router.add_post("/api/settings/mode", action_handler("mode"))
+    for action in ("approve", "reject"):
+        app.router.add_post("/api/proposals/{id:\\d+}/" + action, action_handler(action))
+    app.router.add_post(r"/api/positions/{id:\d+}/close", action_handler("close"))
+    app.router.add_post(r"/api/positions/{id:\d+}/modify", action_handler("modify"))
+    app.router.add_post("/api/orders/manual", action_handler("manual"))
+    app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
+    app.router.add_post("/api/integrations", action_handler("add", management=True))
+    for action in ("update", "delete", "test"):
+        app.router.add_post(r"/api/integrations/{id:\d+}/" + action, action_handler(action, management=True))
+    app.router.add_post("/api/indicators/reset", action_handler("indicator_reset", management=True))
+    app.router.add_post("/api/indicators/{key:[a-z0-9_]+}/update", action_handler("indicator_update", management=True))
+    app.router.add_get("/{path:.*}", serve_static)
+    return app
+
+
+def run(database, host, port, paper_config=None, integration_config=None):
+    if host != "127.0.0.1" or port != 8787:
+        raise ValueError("Sentinel dashboard must bind to 127.0.0.1:8787")
+    web.run_app(create_app(database, paper_config=paper_config, integration_config=integration_config), host=host, port=port,
+                handler_cancellation=True, shutdown_timeout=5)

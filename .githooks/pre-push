@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+owner='malikrafay55'
+email='150069664+malikrafay55@users.noreply.github.com'
+expected=$(printf '%s\t%s\t%s\t%s' "$owner" "$email" "$owner" "$email")
+
+while read -r local_ref local_sha remote_ref remote_sha
+do
+    remote_sha=${remote_sha%$(printf '\r')}
+    case "$remote_ref" in
+        refs/heads/*|refs/tags/*) ;;
+        *) continue ;;
+    esac
+    case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+    case "$remote_sha" in
+        *[!0]*) range="$remote_sha..$local_sha" ;;
+        *) range="$local_sha" ;;
+    esac
+
+    identities=$(git log --format='%an%x09%ae%x09%cn%x09%ce' "$range")
+    trailers=$(git log --format='%(trailers:key=Co-authored-by,valueonly,unfold)' "$range")
+    if printf '%s\n' "$identities" | grep -Fvx "$expected" | grep -q '[^[:space:]]' ||
+       printf '%s\n' "$trailers" | grep -q '[^[:space:]]'
+    then
+        printf '%s\n' "Push blocked: commits must use the repository owner's identity with no co-author trailers." >&2
+        exit 1
+    fi
+done

@@ -1,0 +1,442 @@
+import json
+import math
+import re
+from dataclasses import asdict, dataclass
+
+from .models import Quote, synthetic_quote
+from .paper import (MARGIN_MODES, PAPER_LIMIT_DEFAULTS, STOP_LIQUIDATION_ERROR, account_state,
+                    position_liquidation, quote_is_fresh, records, reserved_margin, size_trade, transaction)
+from .radar_feeds import save_equity
+from .strategies.base import Idea
+
+DAY_MS = 86_400_000
+MODES = {"MANUAL", "AUTO", "PAUSED"}
+
+
+class Conflict(ValueError):
+    pass
+
+
+def audit(db, now, actor, event, entity, ident, summary, **details):
+    db.execute("""
+        INSERT INTO audit_log(ts_ms,actor,event_type,entity_type,entity_id,summary,details_json)
+        VALUES (?,?,?,?,?,?,?)
+    """, (now, actor, event, entity, ident, summary, json.dumps(details, allow_nan=False)))
+
+
+def auto_count(db, now, *, excluding=None):
+    return db.execute("""
+        SELECT count(*) FROM trade_proposals WHERE execution_origin='AUTO'
+          AND (status='EXECUTED' OR (status='APPROVED' AND expires_ts_ms>?))
+          AND decided_ts_ms>=? AND (? IS NULL OR id<>?)
+    """, (now, now - now % DAY_MS, excluding, excluding)).fetchone()[0]
+
+
+def settings(db, now):
+    out = {key: json.loads(value) for key, value in db.execute("SELECT key,value_json FROM runtime_settings")}
+    out["auto_trades_today"] = db.execute("""
+        SELECT count(*) FROM trade_proposals WHERE execution_origin='AUTO' AND status='EXECUTED'
+          AND decided_ts_ms>=?
+    """, (now - now % DAY_MS,)).fetchone()[0]
+    return out
+
+
+def proposal(db, ident):
+    found = records(db, "SELECT * FROM trade_proposals WHERE id=?", (ident,))
+    if not found:
+        raise KeyError("proposal not found")
+    return found[0]
+
+
+def number(payload, key, default, lower, upper):
+    value = payload.get(key, default)
+    if (type(value) not in (int, float) or not lower <= value <= upper
+            or (isinstance(value, float) and not math.isfinite(value))):
+        raise ValueError(f"{key} out of bounds")
+    return value
+
+
+def note(payload):
+    value = payload.get("note", "")
+    if not isinstance(value, str) or len(value) > 500 or "\x00" in value:
+        raise ValueError("note must be text up to 500 characters")
+    return value
+
+
+def margin_inputs(payload, defaults, *, key="leverage"):
+    leverage = payload.get(key, defaults.get("default_leverage", 1))
+    mode = payload.get("margin_mode", defaults.get("margin_mode", "CROSS"))
+    if type(leverage) is not int or not 1 <= leverage <= 100:
+        raise ValueError(f"{key} must be an integer from 1 to 100")
+    if not isinstance(mode, str) or mode not in MARGIN_MODES:
+        raise ValueError("margin_mode must be CROSS or ISOLATED")
+    return leverage, mode
+
+
+def approval_sizing(db, ident):
+    result = db.execute("""
+        SELECT json_extract(details_json,'$.requested_margin_usd') FROM audit_log
+        WHERE entity_type='proposal' AND entity_id=? AND event_type IN ('PROPOSAL_APPROVED','MANUAL_ORDER_SUBMITTED') AND actor='USER'
+        ORDER BY id DESC LIMIT 1
+    """, (ident,)).fetchone()
+    return result[0] if result else None
+
+
+def persisted_crypto_quote(db, symbol, market, venue, now, max_age):
+    result = db.execute("""
+        SELECT symbol,venue,market_type,bid,ask,bid_size,ask_size,spread_bps,funding_rate,mark_price,
+               source_ts_ms,received_ts_ms,is_delayed
+        FROM crypto_quotes WHERE symbol=? AND venue=? AND market_type=?
+        ORDER BY received_ts_ms DESC,id DESC LIMIT 1
+    """, (symbol, venue, market)).fetchone()
+    if result:
+        quote = Quote(*result)
+        if not quote.is_delayed and quote_is_fresh(quote, now, max_age):
+            return quote
+    return None
+
+
+def approval_perp_quote(db, row, now, max_age):
+    quote = persisted_crypto_quote(db, row["symbol"], "perp", row["venue"], now, max_age)
+    if quote:
+        return quote
+    mover = db.execute("""
+        SELECT price FROM radar_crypto_movers WHERE symbol=? AND received_ts_ms BETWEEN ? AND ?
+    """, (row["symbol"], now-120_000, now)).fetchone()
+    return synthetic_quote(row["symbol"], row["venue"], "perp", mover[0] if mover else row["ref_price"], 2, now, 1)
+
+
+def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_positions=3, paper_config=None):
+    allowed = {
+        "mode": {"execution_mode", "auto_min_score", "auto_allow_gap_chase", "auto_max_daily_trades",
+                 "margin_mode", "default_leverage"},
+        "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode"}, "reject": {"note"}, "close": {"close_pct", "note"},
+        "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note"},
+    }
+    if type(payload) is not dict or set(payload) - allowed[action]:
+        raise ValueError("JSON object contains unexpected fields")
+    with transaction(db):
+        return apply_control(db, now, action, ident, payload,
+                             max_risk_pct=max_risk_pct, max_open_positions=max_open_positions, paper_config=paper_config)
+
+
+def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_positions=3, paper_config=None):
+    if action == "mode":
+        before = settings(db, now)
+        mode = payload.get("execution_mode", before["execution_mode"])
+        margin_inputs(payload, before, key="default_leverage")
+        if not isinstance(mode, str) or mode not in MODES:
+            raise ValueError("invalid execution_mode")
+        for key, maximum in (("auto_min_score", 100), ("auto_max_daily_trades", 5)):
+            if key in payload and (type(payload[key]) is not int or not 0 <= payload[key] <= maximum):
+                raise ValueError(f"{key} must be an integer from 0 to {maximum}")
+        if "auto_allow_gap_chase" in payload and type(payload["auto_allow_gap_chase"]) is not bool:
+            raise ValueError("auto_allow_gap_chase must be boolean")
+        db.executemany("""
+            UPDATE runtime_settings SET value_json=?,updated_ts_ms=?,updated_by='USER' WHERE key=?
+        """, ((json.dumps(value), now, key) for key, value in payload.items()))
+        after = settings(db, now)
+        audit(db, now, "USER", "SETTINGS_CHANGED", "settings", None, f"{before['execution_mode']} → {mode}" if before["execution_mode"] != mode else "Paper settings updated",
+              before=before, after=after)
+        return after
+    if action == "modify":
+        return modify_position(db, now, ident, payload, paper_config)
+    message = note(payload)
+    if action == "close":
+        pct = number(payload, "close_pct", 100, 10, 100)
+        row = db.execute("SELECT status FROM paper_positions WHERE id=?", (ident,)).fetchone()
+        if not row:
+            raise KeyError("position not found")
+        if row[0] != "OPEN" or db.execute("""
+            SELECT 1 FROM position_close_requests WHERE position_id=? AND status='CLOSE_REQUESTED'
+        """, (ident,)).fetchone():
+            raise Conflict("position is closed or a close is already queued")
+        request = db.execute("""
+            INSERT INTO position_close_requests(position_id,requested_ts_ms,note,status,close_pct)
+            VALUES (?,?,?,'CLOSE_REQUESTED',?)
+        """, (ident, now, message, pct)).lastrowid
+        audit(db, now, "USER", "CLOSE_REQUESTED", "position", ident, "Manual paper close queued",
+              note=message, request_id=request, close_pct=pct)
+        return {"id": request, "position_id": ident, "status": "CLOSE_REQUESTED", "close_pct": pct}
+    row = proposal(db, ident)
+    if row["status"] != "PENDING" or row["expires_ts_ms"] <= now:
+        raise Conflict("proposal is no longer pending")
+    if action == "reject":
+        db.execute("""
+            UPDATE trade_proposals SET status='REJECTED',decided_ts_ms=?,decision_note=? WHERE id=?
+        """, (now, message, ident))
+        audit(db, now, "USER", "PROPOSAL_REJECTED", "proposal", ident, "Manually rejected", note=message)
+        return dict(proposal(db, ident))
+    if row["expires_ts_ms"] - now < 5_000:
+        raise Conflict("proposal expires in under 5 seconds")
+    current = settings(db, now)
+    leverage, margin = margin_inputs(payload, current if row["market_type"] == "perp" else {})
+    if row["market_type"] != "perp":
+        if leverage != 1:
+            raise ValueError("only perpetual paper trades support leverage above 1x")
+        margin = "CROSS"
+    guard_entry(db, current["execution_mode"], row["symbol"], max_open_positions)
+    if row["market_type"] == "equity_sim":
+        latest = db.execute("""
+            SELECT market_state FROM equity_quotes WHERE symbol=?
+            ORDER BY received_ts_ms DESC,id DESC LIMIT 1
+        """, (row["symbol"],)).fetchone()
+        if not latest or latest[0] == "CLOSED":
+            raise Conflict("equity market is closed")
+    # The persisted proposal schema caps suggested risk at 1%.
+    max_risk_pct = min(max_risk_pct, 1.0)
+    risk = number(payload, "risk_pct", min(row["suggested_risk_pct"], max_risk_pct), .0001, max_risk_pct)
+    stop = number(payload, "stop_loss", row["stop_loss"], 1e-12, 1e12)
+    target = number(payload, "take_profit", row["take_profit"], 1e-12, 1e12)
+    sign = 1 if row["direction"] == "LONG" else -1
+    if min(sign * (row["ref_price"] - stop), sign * (target - row["ref_price"])) <= 0:
+        raise ValueError("stop and target must bracket the reference in the trade direction")
+    requested_margin = None
+    if "margin_usd" in payload or leverage > 1:
+        limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {}), "max_risk_pct": max_risk_pct}
+        opening = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
+        equity = account_state(db, opening[0]).equity if opening else 0.0
+        reserved = reserved_margin(db)
+        if "margin_usd" in payload:
+            if "risk_pct" in payload:
+                raise ValueError("Choose Risk % or Margin $, not both")
+            available = max(0, equity * limits["max_portfolio_notional_x"] - reserved)
+            if available < 10:
+                raise ValueError("Available margin is below $10")
+            requested_margin = number(payload, "margin_usd", None, 10, available)
+        if leverage > 1:
+            quote = approval_perp_quote(db, row, now, limits["max_quote_age_ms"])
+            idea = Idea(row["direction"], row["ref_price"], stop, target, 0, "")
+            _, reason = size_trade(quote, idea, equity, limits, reserved, risk_pct=risk,
+                                   leverage=leverage, margin_mode=margin, target_margin_usd=requested_margin)
+            if reason in {STOP_LIQUIDATION_ERROR, "LIQUIDATION_BEFORE_ENTRY"}:
+                raise ValueError(STOP_LIQUIDATION_ERROR)
+            if reason == "BRACKET_NOT_EXECUTABLE":
+                raise ValueError("The displayed quote is already outside the stop or target")
+    db.execute("""
+        UPDATE trade_proposals SET status='APPROVED',execution_origin='MANUAL',decided_ts_ms=?,
+            decision_note=?,suggested_risk_pct=?,stop_loss=?,take_profit=?,margin_mode=?,leverage=? WHERE id=?
+    """, (now, message, risk, stop, target, margin, leverage, ident))
+    audit(db, now, "USER", "PROPOSAL_APPROVED", "proposal", ident, "Manually approved", note=message,
+          risk_pct=risk, stop_loss=stop, take_profit=target, margin_mode=margin, leverage=leverage,
+          sizing_mode="MARGIN_USD" if requested_margin is not None else "RISK_PCT",
+          requested_margin_usd=requested_margin)
+    return dict(proposal(db, ident))
+
+
+def guard_entry(db, mode, symbol, max_open_positions):
+    if mode == "PAUSED":
+        raise Conflict("execution is paused")
+    if db.execute("SELECT halted_ts_ms FROM paper_risk_state WHERE singleton=1 AND halted_ts_ms IS NOT NULL").fetchone():
+        raise Conflict("paper drawdown circuit breaker is latched")
+    open_symbols = {symbol for symbol, in db.execute("SELECT symbol FROM paper_positions WHERE status='OPEN'")}
+    if symbol in open_symbols:
+        raise Conflict(f"open position already exists for {symbol}")
+    if len(open_symbols) >= max_open_positions:
+        raise Conflict("maximum open paper positions reached")
+
+
+def trailing_pct(payload):
+    return None if payload.get("trailing_stop_pct") is None else number(payload, "trailing_stop_pct", None, .25, 25)
+
+
+def instrument(symbol, market):
+    if not isinstance(market, str) or market not in ("spot", "perp", "equity_sim"):
+        raise ValueError("Choose a paper market.")
+    if not isinstance(symbol, str):
+        raise ValueError("Enter a ticker symbol.")
+    symbol = symbol.strip().upper()
+    pattern = r"[A-Z][A-Z0-9.\-]{0,14}" if market == "equity_sim" else r"[A-Z0-9]{2,20}USDT"
+    if not re.fullmatch(pattern, symbol):
+        raise ValueError("Enter a valid symbol for this market.")
+    return symbol, market
+
+
+def equity_sample(db, symbol):
+    return next(iter(records(db, """
+        SELECT * FROM equity_quotes WHERE symbol=? ORDER BY received_ts_ms DESC,id DESC LIMIT 1
+    """, (symbol,))), None)
+
+
+def equity_is_fresh(row, now):
+    return (row and 0 <= now - row["received_ts_ms"] <= 360_000
+            and 0 <= now - row["source_ts_ms"] <= 1_200_000)
+
+
+@dataclass(frozen=True)
+class OrderQuote:
+    quote: Quote
+    equity: dict | None = None
+
+    def view(self):
+        data = asdict(self.quote)
+        if self.equity is not None:
+            data.update(market_state=self.equity["market_state"], received_ts_ms=self.equity["received_ts_ms"],
+                        source_ts_ms=self.equity["source_ts_ms"])
+        return data
+
+
+def equity_order_quote(row):
+    return OrderQuote(synthetic_quote(row["symbol"], "yahoo_finance", "equity_sim", row["price"],
+                                      3, row["received_ts_ms"], 1), dict(row))
+
+
+def modify_position(db, now, ident, payload, paper_config=None):
+    # Called inside the same immediate transaction as the other desk controls.
+    found = records(db, "SELECT * FROM paper_positions WHERE id=?", (ident,))
+    if not found or found[0]["status"] != "OPEN":
+        raise Conflict("position is no longer open")
+    current = found[0]
+    changes = {"stop_loss", "take_profit", "trailing_stop_pct"}
+    breakeven = payload.get("move_to_breakeven", False)
+    if type(breakeven) is not bool or (breakeven and "stop_loss" in payload):
+        raise ValueError("Choose either a Stop Loss or Move to Breakeven.")
+    if not breakeven and not (changes & payload.keys()):
+        raise ValueError("Select a protection change.")
+    limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {})}
+    market = current["market_type"]
+    symbol = current["symbol"]
+    sign = 1 if current["direction"] == "LONG" else -1
+    disabling = (not breakeven and set(payload) <= {"trailing_stop_pct", "note", "move_to_breakeven"}
+                 and "trailing_stop_pct" in payload and payload["trailing_stop_pct"] is None)
+    quote = None
+    if not disabling:
+        if market == "equity_sim":
+            row = equity_sample(db, symbol)
+            if equity_is_fresh(row, now) and row["market_state"] != "CLOSED":
+                quote = equity_order_quote(row).quote
+        else:
+            quote = persisted_crypto_quote(db, symbol, market, current["venue"], now, limits["max_quote_age_ms"])
+            if not quote and market == "perp" and current["leverage"] == 1:
+                last = db.execute("SELECT price FROM radar_crypto_movers WHERE symbol=? AND received_ts_ms BETWEEN ? AND ?",
+                                  (symbol, now - 120_000, now)).fetchone()
+                if last:
+                    quote = synthetic_quote(symbol, current["venue"], market, last[0], 2, now, 1)
+        if quote is None:
+            raise Conflict("No fresh executable price is available for this position.")
+    touch = (quote.bid if sign == 1 else quote.ask) if quote else None
+    stop = number(payload, "stop_loss", current["stop_loss"], 1e-12, 1e12)
+    target = number(payload, "take_profit", current["take_profit"], 1e-12, 1e12)
+    if breakeven:
+        fee_bps = 0 if market == "equity_sim" else limits["taker_fee_bps"][market]
+        stop = current["entry_price"] * (1 + sign * (2 * fee_bps + limits["slippage_bps"]) / 10_000)
+        if sign * (touch - stop) <= 0:
+            raise Conflict("Price must be in profit before moving Stop Loss to breakeven")
+        # The breakeven control must never loosen an already better stop.
+        stop = max(stop, current["stop_loss"]) if sign == 1 else min(stop, current["stop_loss"])
+    if breakeven or "stop_loss" in payload:
+        if sign * (touch - stop) <= 0:
+            raise ValueError("Stop Loss must be on the protective side of the current price.")
+        opening = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
+        liq = position_liquidation(db, current, account_state(db, opening[0]).equity)
+        if liq is not None and sign * (stop - liq) <= 0:
+            raise ValueError(STOP_LIQUIDATION_ERROR)
+    if "take_profit" in payload and sign * (target - touch) <= 0:
+        raise ValueError("Take Profit must be on the profit side of the current price.")
+    pct = trailing_pct(payload) if "trailing_stop_pct" in payload else current["trailing_stop_pct"]
+    changed_pct = pct != current["trailing_stop_pct"]
+    peak = None if pct is None else touch if changed_pct else current["peak_favorable_price"]
+    active = int(pct is not None and stop == current["stop_loss"] and current["trailing_stop_active"])
+    db.execute("""
+        UPDATE paper_positions SET stop_loss=?,take_profit=?,trailing_stop_pct=?,peak_favorable_price=?,
+            trailing_stop_active=? WHERE id=?
+    """, (stop, target, pct, peak, active, ident))
+    audit(db, now, "USER", "POSITION_MODIFIED", "position", ident, "Paper position protection updated",
+          before={key: current[key] for key in sorted(changes)}, stop_loss=stop, take_profit=target,
+          trailing_stop_pct=pct, move_to_breakeven=breakeven, note=note(payload))
+    return dict(records(db, "SELECT * FROM paper_positions WHERE id=?", (ident,))[0])
+
+
+MANUAL_FIELDS = {"symbol", "market_type", "direction", "sizing_mode", "risk_pct", "margin_usd",
+                 "stop_loss", "take_profit", "margin_mode", "leverage", "trailing_stop_pct", "note"}
+
+
+def manual_instrument(payload):
+    if type(payload) is not dict or set(payload) - MANUAL_FIELDS:
+        raise ValueError("JSON object contains unexpected fields")
+    return instrument(payload.get("symbol"), payload.get("market_type"))
+
+
+def submit_manual(db, now, payload, sample, paper_config=None):
+    symbol, market = manual_instrument(payload)
+    limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {})}
+    with transaction(db):
+        current = settings(db, now)
+        guard_entry(db, current["execution_mode"], symbol, limits["max_open_positions"])
+        if db.execute("SELECT 1 FROM trade_proposals WHERE symbol=? AND status='APPROVED' AND expires_ts_ms>?",
+                      (symbol, now)).fetchone():
+            raise Conflict(f"an approved paper order already exists for {symbol}")
+        direction = payload.get("direction")
+        if direction not in ("LONG", "SHORT") or (direction == "SHORT" and market == "spot"):
+            raise ValueError("Spot paper orders support Long only." if market == "spot" else "Choose Long or Short.")
+        leverage, margin = margin_inputs(payload, current if market == "perp" else {})
+        if market != "perp":
+            if leverage != 1:
+                raise ValueError("only perpetual paper trades support leverage above 1x")
+            margin = "CROSS"
+        if market == "equity_sim":
+            if sample is None or sample.equity["market_state"] == "CLOSED":
+                raise Conflict("equity market is closed or no executable quote is available")
+            if not equity_is_fresh(sample.equity, now):
+                raise Conflict("No fresh executable price is available for this order.")
+        elif (sample is None or sample.quote.is_delayed or
+              not quote_is_fresh(sample.quote, now, limits["max_quote_age_ms"])):
+            raise Conflict("No fresh executable price is available for this order.")
+        quote = sample.quote
+        if (quote.symbol, quote.market_type) != (symbol, market):
+            raise Conflict("The quote does not match the order.")
+        stop = number(payload, "stop_loss", None, 1e-12, 1e12)
+        target = number(payload, "take_profit", None, 1e-12, 1e12)
+        maximum = min(limits["max_risk_pct"], 1.0)
+        sizing = payload.get("sizing_mode")
+        opening = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
+        equity = account_state(db, opening[0]).equity if opening else 0.0
+        reserved = reserved_margin(db)
+        requested_margin = None
+        risk = maximum
+        if sizing == "RISK_PCT" and "margin_usd" not in payload:
+            risk = number(payload, "risk_pct", None, .0001, maximum)
+        elif sizing == "MARGIN_USD" and "risk_pct" not in payload:
+            available = max(0, equity * limits["max_portfolio_notional_x"] - reserved)
+            requested_margin = number(payload, "margin_usd", None, 10, available)
+        else:
+            raise ValueError("Choose Risk % or Margin $, and provide the matching amount.")
+        reference = (quote.bid + quote.ask) / 2
+        _, reason = size_trade(quote, Idea(direction, reference, stop, target, 0, ""),
+                               equity, limits, reserved, risk_pct=risk, leverage=leverage,
+                               margin_mode=margin, target_margin_usd=requested_margin)
+        if reason in {STOP_LIQUIDATION_ERROR, "LIQUIDATION_BEFORE_ENTRY"}:
+            raise ValueError(STOP_LIQUIDATION_ERROR)
+        if reason == "BRACKET_NOT_EXECUTABLE":
+            raise ValueError("The displayed quote is already outside the stop or target")
+        if reason:
+            raise Conflict("Paper account guard blocked this order: " + reason)
+        regime = db.execute("SELECT id FROM regime_snapshots ORDER BY ts_ms DESC,id DESC LIMIT 1").fetchone()
+        if not regime:
+            raise Conflict("The paper desk is waiting for a market regime snapshot.")
+        if sample.equity is not None:
+            save_equity(db, sample.equity)
+        else:
+            db.execute("""
+                INSERT INTO crypto_quotes(symbol,venue,market_type,bid,ask,bid_size,ask_size,spread_bps,funding_rate,
+                    mark_price,source_ts_ms,received_ts_ms,is_delayed)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+                    SELECT 1 FROM crypto_quotes WHERE symbol=? AND venue=? AND market_type=? AND received_ts_ms>=?
+                )
+            """, (*asdict(quote).values(), symbol, quote.venue, market, quote.received_ts_ms))
+        pct = trailing_pct(payload)
+        rationale = note(payload) or "Manual paper order"
+        asset = "crypto" if market != "equity_sim" else "commodity" if symbol in {"GLD", "USO"} else "equity"
+        ident = db.execute("""
+            INSERT INTO trade_proposals(created_ts_ms,expires_ts_ms,status,execution_origin,asset_class,symbol,venue,
+                market_type,direction,trigger_type,catalyst_score,technical_score,macro_score,composite_score,ref_price,
+                gap_pct,gap_warning,stop_loss,take_profit,suggested_risk_pct,rationale,regime_snapshot_id,decided_ts_ms,
+                decision_note,margin_mode,leverage,trailing_stop_pct)
+            VALUES (?,?,'APPROVED','DISCRETIONARY',?,?,?, ?,?,'MANUAL',0,0,0,0,?,0,0,?,?,?,?,?,?,?,?,?,?)
+        """, (now, now + 60_000, asset, symbol, quote.venue, market, direction, reference, stop, target, risk,
+              rationale, regime[0], now, rationale, margin, leverage, pct)).lastrowid
+        audit(db, now, "USER", "MANUAL_ORDER_SUBMITTED", "proposal", ident, "Discretionary paper order queued",
+              symbol=symbol, market_type=market, direction=direction, note=rationale, sizing_mode=sizing,
+              requested_margin_usd=requested_margin, risk_pct=risk, leverage=leverage, margin_mode=margin,
+              stop_loss=stop, take_profit=target, trailing_stop_pct=pct)
+        return dict(proposal(db, ident))

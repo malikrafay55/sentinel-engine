@@ -1,0 +1,523 @@
+import logging
+import math
+import sqlite3
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+
+from .models import MAX_FUTURE_SKEW_MS
+
+LOG = logging.getLogger(__name__)
+FUNDING_INTERVAL = 8 * 3_600_000
+MAINTENANCE_MARGIN_RATE = 0.005
+MARGIN_MODES = {"CROSS", "ISOLATED"}
+STOP_LIQUIDATION_ERROR = "Stop Loss must sit safely before the Estimated Liquidation Price — lower leverage or tighten Stop Loss"
+PAPER_LIMIT_DEFAULTS = {
+    "max_risk_pct": 1.0, "max_position_notional_x": 1.0, "max_portfolio_notional_x": 1.0,
+    "max_open_positions": 3, "slippage_bps": 2, "max_quote_age_ms": 3000,
+    "taker_fee_bps": {"spot": 10, "perp": 5},
+}
+
+
+def estimate_liquidation(direction, entry_price, qty, leverage, margin_mode, margin_used_usd,
+                         available_cross_equity, *, market_type="perp"):
+    if market_type != "perp" or leverage <= 1:
+        return None
+    sign = 1 if direction == "LONG" else -1
+    collateral = (margin_used_usd if margin_mode == "ISOLATED"
+                  else max(margin_used_usd, available_cross_equity))
+    return max(1e-9, entry_price - sign * (collateral / qty - entry_price * MAINTENANCE_MARGIN_RATE))
+
+
+@contextmanager
+def transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def records(db, sql, params=()):
+    cursor = db.execute(sql, params)
+    cursor.row_factory = sqlite3.Row
+    return cursor.fetchall()
+
+
+@dataclass(frozen=True)
+class Account:
+    balance: float
+    equity: float
+    count: int
+
+
+def has_active_desk(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='position_partials'").fetchone())
+
+
+def account_state(db, starting, *, partials=None):
+    if partials is None:
+        partials = has_active_desk(db)
+    open_realized = "COALESCE(SUM(realized_partial_pnl_usd) FILTER (WHERE status='OPEN'), 0.0)" if partials else "0.0"
+    realized, partial_net, unrealized, opened = db.execute(f"""
+        SELECT COALESCE(SUM(net_pnl_usd) FILTER (WHERE status='CLOSED'), 0.0), {open_realized},
+               COALESCE(SUM(unrealized_pnl_usd) FILTER (WHERE status='OPEN'), 0.0),
+               COUNT(*) FILTER (WHERE status='OPEN') FROM paper_positions
+    """).fetchone()
+    balance = math.fsum((starting, realized, partial_net))
+    return Account(balance, math.fsum((balance, unrealized)), opened)
+
+
+def reserved_margin(db, excluding=None):
+    return db.execute("""
+        SELECT COALESCE(SUM(margin_used_usd + fees_usd),0)
+        FROM paper_positions WHERE status='OPEN' AND id IS NOT ?
+    """, (excluding,)).fetchone()[0]
+
+
+def position_liquidation(db, position, equity):
+    liq = position["liquidation_price"]
+    if liq is not None and position["margin_mode"] == "CROSS":
+        collateral = equity - position["unrealized_pnl_usd"] + position["funding_usd"]
+        collateral -= reserved_margin(db, excluding=position["id"])
+        liq = estimate_liquidation(position["direction"], position["entry_price"], position["qty"],
+                                   position["leverage"], "CROSS", position["margin_used_usd"], collateral)
+    return liq
+
+
+def quote_is_fresh(quote, now, max_age):
+    return (0 <= now - quote.received_ts_ms <= max_age and
+            (quote.source_ts_ms is None or -MAX_FUTURE_SKEW_MS <= now - quote.source_ts_ms <= max_age))
+
+
+def margin_metrics(positions, prices, equity):
+    leveraged = [position for position in positions if position.get("market_type") == "perp"
+                 and position.get("leverage", 1) > 1]
+    maintenance = math.fsum(position["qty"] * prices.get((position["symbol"], position["venue"]), position["entry_price"])
+                            * MAINTENANCE_MARGIN_RATE for position in leveraged)
+    ratio = min(100, max(0, 100 * maintenance / equity)) if equity and equity > 0 else (100.0 if maintenance else 0.0)
+    return {"maintenance_margin_usd": maintenance, "margin_ratio_pct": ratio}
+
+
+def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage=1,
+               margin_mode="CROSS", target_margin_usd=None):
+    if equity <= 0:
+        return None, "NONPOSITIVE_EQUITY"
+    slip = config["slippage_bps"] / 10_000
+    fee = 0.0 if quote.market_type == "equity_sim" else config["taker_fee_bps"][quote.market_type] / 10_000
+    sign = 1 if idea.direction == "LONG" else -1
+    if sign < 0 and quote.market_type == "spot":
+        return None, "SPOT_SHORT_DISABLED"
+    touch = quote.ask if sign == 1 else quote.bid
+    opposite = quote.bid if sign == 1 else quote.ask
+    entry = touch * (1 + sign * slip)
+    stop_fill = idea.stop * (1 - sign * slip)
+    if sign * (opposite - idea.stop) <= 0 or sign * (idea.target - entry) <= 0:
+        return None, "BRACKET_NOT_EXECUTABLE"
+    risk_unit = sign * (entry - stop_fill) + fee * (entry + stop_fill)
+    limit = config["max_risk_pct"]
+    risk_budget = equity * (limit if risk_pct is None else min(limit, risk_pct)) / 100
+    headroom = equity * config["max_portfolio_notional_x"] - reserved
+    if headroom <= 0:
+        return None, "PORTFOLIO_MARGIN_CAP"
+    max_position = equity * config["max_position_notional_x"] * leverage
+    # Include the immediate spread and fees in post-fill equity headroom.
+    liquidate = opposite * (1 - sign * slip)
+    entry_loss = sign * (entry - liquidate) + fee * (entry + liquidate)
+    unit_reserve = entry / leverage + fee * entry + config["max_portfolio_notional_x"] * entry_loss
+    desired = (target_margin_usd * leverage / entry if target_margin_usd is not None else risk_budget / risk_unit)
+    qty = min(desired, max_position / entry, headroom / unit_reserve,
+              quote.ask_size if sign == 1 else quote.bid_size)
+    if not math.isfinite(qty) or qty <= 0:
+        return None, "NO_EXECUTABLE_QUANTITY"
+    unrealized = -entry_loss * qty
+    margin = qty * entry / leverage
+    liq = estimate_liquidation(idea.direction, entry, qty, leverage, margin_mode, margin,
+                               equity - reserved, market_type=quote.market_type)
+    if liq is not None:
+        mark = quote.mark_price if quote.mark_price is not None else opposite
+        if sign * (mark - liq) <= 0:
+            return None, "LIQUIDATION_BEFORE_ENTRY"
+        if sign * (idea.stop - liq) <= 0:
+            return None, STOP_LIQUIDATION_ERROR
+    return (qty, entry, fee * entry * qty, unrealized, margin, liq), None
+
+
+class Paper:
+    def __init__(self, store, config, now):
+        self.store = store
+        self.db = store.db
+        self.config = config
+        self.starting = float(config["starting_balance_usd"])
+        self.has_partials = has_active_desk(self.db)
+        self.marks = {}
+        self.live_perp_quotes = {}
+        self.pending_liquidations = {ident for ident, in self.db.execute("""
+            SELECT a.entity_id FROM audit_log a JOIN paper_positions p ON p.id=a.entity_id
+            WHERE a.event_type='LIQUIDATION_TRIGGERED' AND a.entity_type='position' AND p.status='OPEN'
+        """)}
+        self.settled_boundary = None
+        store.check_disk(now)
+        with transaction(self.db):
+            init = self.db.execute("""
+                SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'
+            """).fetchone()
+            if init is None:
+                self.db.execute("""
+                    INSERT INTO paper_risk_state (singleton,peak_equity_usd) VALUES (1,?)
+                """, (self.starting,))
+                self.ledger(now, "INIT")
+            elif init[0] != self.starting:
+                raise ValueError("configured starting balance differs from the existing paper account")
+
+    def account(self):
+        return account_state(self.db, self.starting, partials=self.has_partials)
+
+    def risk_state(self, now, equity):
+        previous, halted, max_drawdown = self.db.execute("""
+            SELECT peak_equity_usd, halted_ts_ms, max_drawdown_pct
+            FROM paper_risk_state WHERE singleton=1
+        """).fetchone()
+        peak = max(previous, equity)
+        drawdown = 100 * (peak - equity) / peak
+        previously_halted = halted
+        if halted is None and drawdown >= self.config["max_drawdown_pct"]:
+            halted = now
+            LOG.warning("paper drawdown circuit latched: %.6f%%", drawdown)
+        if peak != previous or halted != previously_halted or drawdown > max_drawdown:
+            self.db.execute("""
+                UPDATE paper_risk_state SET peak_equity_usd=?, halted_ts_ms=?, max_drawdown_pct=?
+                WHERE singleton=1
+            """, (peak, halted, max(drawdown, max_drawdown)))
+        return drawdown, halted is not None
+
+    def ledger(self, now, event, position=None, note=None, boundary=None):
+        account = self.account()
+        drawdown, _ = self.risk_state(now, account.equity)
+        self.db.execute("""
+            INSERT INTO paper_equity_ledger (
+                ts_ms, event_type, balance_usd, equity_usd, open_positions_count,
+                drawdown_pct, position_id, note, funding_boundary_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (now, event, account.balance, account.equity, account.count, drawdown,
+              position, note, boundary))
+        return account
+
+    def mark_account(self, now):
+        self.store.check_disk(now)
+        with transaction(self.db):
+            return self.ledger(now, "MARK")
+
+    @property
+    def slip(self):
+        return self.config["slippage_bps"] / 10_000
+
+    def fee(self, market):
+        return 0.0 if market == "equity_sim" else self.config["taker_fee_bps"][market] / 10_000
+
+    def reserved_margin(self, excluding=None):
+        return reserved_margin(self.db, excluding)
+
+    def allocation(self, quote, idea, now, risk_pct=None, *, leverage=1, margin_mode="CROSS",
+                   target_margin_usd=None):
+        if quote.market_type != "perp":
+            leverage, margin_mode = 1, "CROSS"
+        elif type(leverage) is not int or not 1 <= leverage <= 100 or margin_mode not in MARGIN_MODES:
+            raise ValueError("invalid paper leverage or margin mode")
+        account = self.account()
+        _, halted = self.risk_state(now, account.equity)
+        if halted:
+            return None, "DRAWDOWN_CIRCUIT_BREAKER"
+        if account.equity <= 0:
+            return None, "NONPOSITIVE_EQUITY"
+        if account.count >= self.config["max_open_positions"]:
+            return None, "MAX_OPEN_POSITIONS"
+        existing = self.db.execute("""
+            SELECT 1 FROM paper_positions WHERE status='OPEN' AND symbol=?
+        """, (quote.symbol,)).fetchone()
+        if existing:
+            return None, "SYMBOL_ALREADY_OPEN"
+        return size_trade(quote, idea, account.equity, self.config, self.reserved_margin(),
+                          risk_pct=risk_pct, leverage=leverage, margin_mode=margin_mode,
+                          target_margin_usd=target_margin_usd)
+
+    def submit(self, now, strategy, context, idea, *, risk_pct=None, delayed=False, atomic=True,
+               leverage=1, margin_mode="CROSS", target_margin_usd=None, trailing_stop_pct=None):
+        quote = context.quote
+        if idea.direction not in {"LONG", "SHORT"} or (idea.direction == "SHORT" and quote.market_type == "spot"):
+            raise ValueError("invalid strategy direction for market")
+        if quote.market_type != "perp":
+            leverage, margin_mode = 1, "CROSS"
+        if atomic:
+            self.store.check_disk(now)
+        db = self.db
+        with (transaction(db) if atomic else nullcontext()):
+            prior = db.execute("""
+                SELECT 1 FROM signals WHERE strategy_name=? AND symbol=? AND
+                (ts_ms>? OR trigger_close_ts_ms>=?) LIMIT 1
+            """, (strategy.name, quote.symbol, now - strategy.config["cooldown_sec"] * 1000,
+                  context.trigger_close)).fetchone()
+            if prior:
+                return None
+            cursor = db.execute("""
+                INSERT INTO signals (ts_ms,strategy_name,strategy_version,symbol,venue,market_type,
+                    direction,status,entry_ref_price,stop_loss,take_profit,confidence,rationale,
+                    regime_snapshot_id,trigger_close_ts_ms)
+                VALUES (?,?,?,?,?,?,?,'EMITTED',?,?,?,?,?,?,?)
+            """, (now, strategy.name, strategy.version, quote.symbol, quote.venue, quote.market_type,
+                  idea.direction, idea.entry, idea.stop, idea.target, idea.confidence, idea.rationale,
+                  context.regime.id, context.trigger_close))
+            signal_id = cursor.lastrowid
+            if ((quote.is_delayed and not delayed) or not 0 <= now - quote.received_ts_ms <= self.config["max_quote_age_ms"]
+                    or (quote.source_ts_ms is not None and
+                        (quote.source_ts_ms <= context.trigger_close or
+                         not -MAX_FUTURE_SKEW_MS <= now - quote.source_ts_ms <= self.config["max_quote_age_ms"]))
+                    or quote.received_ts_ms <= context.trigger_close):
+                db.execute("UPDATE signals SET status='EXPIRED',rejection_reason=? WHERE id=?",
+                           ("STALE_OR_PRE_CLOSE_QUOTE", signal_id))
+                return "EXPIRED"
+            if leverage == 1 and margin_mode == "CROSS" and risk_pct is None and target_margin_usd is None:
+                # The frozen replay overrides allocation with the original three-argument signature.
+                order, reason = self.allocation(quote, idea, now)
+            else:
+                order, reason = self.allocation(quote, idea, now, risk_pct, leverage=leverage,
+                                                margin_mode=margin_mode, target_margin_usd=target_margin_usd)
+            if reason:
+                db.execute("UPDATE signals SET status='REJECTED_RISK',rejection_reason=? WHERE id=?",
+                           (reason, signal_id))
+                LOG.info("paper signal %s REJECTED_RISK %s", signal_id, reason)
+                return "REJECTED_RISK"
+            qty, price, fee, unrealized, margin, liq = order
+            self.remember_quote(quote, now)
+            position = db.execute("""
+                INSERT INTO paper_positions (signal_id,strategy_name,strategy_version,symbol,venue,market_type,
+                    direction,status,qty,entry_price,stop_loss,take_profit,opened_ts_ms,fees_usd,unrealized_pnl_usd,
+                    margin_mode,leverage,margin_used_usd,liquidation_price)
+                VALUES (?,?,?,?,?,?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?)
+            """, (signal_id, strategy.name, strategy.version, quote.symbol, quote.venue,
+                  quote.market_type, idea.direction, qty, price, idea.stop, idea.target, now, fee, unrealized,
+                  margin_mode, leverage, margin, liq))
+            if trailing_stop_pct is not None:
+                touch = quote.bid if idea.direction == "LONG" else quote.ask
+                db.execute("UPDATE paper_positions SET trailing_stop_pct=?,peak_favorable_price=? WHERE id=?",
+                           (trailing_stop_pct, touch, position.lastrowid))
+            db.execute("UPDATE signals SET status='EXECUTED' WHERE id=?", (signal_id,))
+            note = repr(fee)
+            if leverage != 1 or margin_mode != "CROSS":
+                note += (f" margin_mode={margin_mode} leverage={leverage} margin_usd={margin!r}"
+                         f" liquidation_price={liq!r}")
+            self.ledger(now, "OPEN", position.lastrowid, note)
+            LOG.info("paper signal %s EXECUTED position %s", signal_id, position.lastrowid)
+            return "EXECUTED"
+
+    def remember_quote(self, quote, now):
+        if (quote.market_type == "perp" and not quote.is_delayed
+                and quote_is_fresh(quote, now, self.config["max_quote_age_ms"])):
+            previous = self.live_perp_quotes.get(quote.symbol)
+            if previous is None or quote.received_ts_ms >= previous.received_ts_ms:
+                self.live_perp_quotes[quote.symbol] = quote
+
+    def current_liquidation(self, position):
+        if position["liquidation_price"] is None or position["margin_mode"] != "CROSS":
+            return position["liquidation_price"]
+        return position_liquidation(self.db, position, self.account().equity)
+
+    def ratchet_stop(self, position, touch, sign):
+        stop = position["stop_loss"]
+        pct = position["trailing_stop_pct"]
+        if pct is None:
+            return stop, False
+        old_peak = position["peak_favorable_price"]
+        peak = touch if old_peak is None or sign * (touch - old_peak) > 0 else old_peak
+        candidate = peak * (1 - sign * pct / 100)
+        tightened = sign * (candidate - stop) > 0
+        active = tightened or bool(position["trailing_stop_active"])
+        if tightened or peak != old_peak:
+            stop = candidate if tightened else stop
+            self.db.execute("""
+                UPDATE paper_positions SET stop_loss=?,peak_favorable_price=?,trailing_stop_active=? WHERE id=?
+            """, (stop, peak, int(active), position["id"]))
+        return stop, active
+
+    def partial_close(self, position, now, pct, exit_price, sign):
+        p = position
+        fraction = pct / 100
+        qty_closed = p["qty"] * fraction
+        remaining = p["qty"] - qty_closed
+        entry_fee = p["fees_usd"] * fraction
+        funding = p["funding_usd"] * fraction
+        fee_per_qty = exit_price * self.fee(p["market_type"])
+        gross_per_qty = sign * (exit_price - p["entry_price"])
+        fees = entry_fee + fee_per_qty * qty_closed
+        gross = gross_per_qty * qty_closed
+        net = math.fsum((gross, funding, -fees))
+        partial = self.db.execute("""
+            INSERT INTO position_partials(position_id,ts_ms,close_pct,qty_closed,exit_price,gross_pnl_usd,fees_usd,
+                funding_realized_usd,net_pnl_usd) VALUES (?,?,?,?,?,?,?,?,?)
+        """, (p["id"], now, pct, qty_closed, exit_price, gross, fees, funding, net)).lastrowid
+        remaining_fees = p["fees_usd"] - entry_fee
+        remaining_funding = p["funding_usd"] - funding
+        unrealized = math.fsum((gross_per_qty * remaining, remaining_funding, -remaining_fees, -fee_per_qty * remaining))
+        self.db.execute("""
+            UPDATE paper_positions SET qty=?,margin_used_usd=?,fees_usd=?,funding_usd=?,unrealized_pnl_usd=?,
+                realized_partial_pnl_usd=realized_partial_pnl_usd+? WHERE id=?
+        """, (remaining, p["margin_used_usd"] * (1 - fraction), remaining_fees,
+              remaining_funding, unrealized, net, p["id"]))
+        if p["margin_mode"] == "CROSS" and p["liquidation_price"] is not None:
+            updated, = records(self.db, "SELECT * FROM paper_positions WHERE id=?", (p["id"],))
+            self.db.execute("UPDATE paper_positions SET liquidation_price=? WHERE id=?",
+                            (self.current_liquidation(updated), p["id"]))
+        self.ledger(now, "PARTIAL_CLOSE", p["id"], f"{pct:g}% of remaining position")
+        # Import locally because the desk also uses the shared accounting helpers in this module.
+        from .desk import audit
+
+        audit(self.db, now, "SYSTEM", "POSITION_PARTIAL_CLOSED", "position", p["id"],
+              "Paper position reduced", partial_id=partial, close_pct=pct, qty_closed=qty_closed,
+              exit_price=exit_price, net_pnl_usd=net, remaining_qty=remaining)
+        return "PARTIAL_CLOSE"
+
+    def on_quote(self, quote, *, delayed=False, manual=False, close_pct=100.0, atomic=True, liquidation_at=None):
+        if manual and (type(close_pct) not in (int, float) or not 10 <= close_pct <= 100):
+            raise ValueError("close_pct must be from 10 to 100")
+        now = quote.received_ts_ms if liquidation_at is None else liquidation_at
+        self.remember_quote(quote, now)
+        if atomic:
+            self.fund(now)
+        row = self.db.execute("""
+            SELECT id FROM paper_positions WHERE status='OPEN' AND symbol=? AND venue=? AND market_type=?
+        """, (quote.symbol, quote.venue, quote.market_type)).fetchone()
+        if row is None:
+            return
+        if atomic:
+            self.store.check_disk(now)
+        with (transaction(self.db) if atomic else nullcontext()):
+            result = records(self.db, "SELECT * FROM paper_positions WHERE id=? AND status='OPEN'", row)
+            if not result:
+                return
+            p = result[0]
+            if (now < p["opened_ts_ms"] or (quote.is_delayed and not delayed)
+                    or not quote_is_fresh(quote, now, self.config["max_quote_age_ms"])):
+                return
+            sign = 1 if p["direction"] == "LONG" else -1
+            touch = quote.bid if sign == 1 else quote.ask
+            liq = self.current_liquidation(p)
+            if liq is not None and quote.is_delayed:
+                # A delayed mover snapshot cannot establish an executable liquidation or stop.
+                return
+            if liq != p["liquidation_price"]:
+                self.db.execute("UPDATE paper_positions SET liquidation_price=? WHERE id=?", (liq, p["id"]))
+            stop, trailed = (self.ratchet_stop(p, touch, sign) if self.has_partials else (p["stop_loss"], False))
+            exit_price = touch * (1 - sign * self.slip)
+            gross = sign * (exit_price - p["entry_price"]) * p["qty"]
+            fees = p["fees_usd"] + exit_price * p["qty"] * self.fee(p["market_type"])
+            net = math.fsum((gross, p["funding_usd"], -fees))
+            capped = liq is not None and p["margin_mode"] == "ISOLATED" and net < -p["margin_used_usd"]
+            if capped:
+                # The simplified simulator absorbs gap losses beyond isolated collateral.
+                net = -p["margin_used_usd"]
+                gross = net - p["funding_usd"] + fees
+            reason = None
+            mark_price = quote.mark_price if quote.mark_price is not None else touch
+            if liq is not None and (p["id"] in self.pending_liquidations or sign * (mark_price - liq) <= 0):
+                reason = "LIQUIDATION"
+            elif manual and close_pct == 100:
+                reason = "SIGNAL_EXIT"
+            elif sign * (touch - stop) <= 0:
+                reason = "TRAILING_STOP" if trailed else "STOP_LOSS"
+            elif sign * (touch - p["take_profit"]) >= 0:
+                reason = "TAKE_PROFIT"
+            elif manual:
+                return self.partial_close(p, now, close_pct, exit_price, sign)
+            if reason:
+                funding = p["funding_usd"]
+                if self.has_partials:
+                    totals = self.db.execute("""
+                        SELECT TOTAL(gross_pnl_usd),TOTAL(fees_usd),TOTAL(funding_realized_usd)
+                        FROM position_partials WHERE position_id=?
+                    """, (p["id"],)).fetchone()
+                    gross, fees, funding = (math.fsum(pair) for pair in zip((gross, fees, funding), totals))
+                    net = math.fsum((p["realized_partial_pnl_usd"], net))
+                self.db.execute("""
+                    UPDATE paper_positions SET status='CLOSED',closed_ts_ms=?,exit_price=?,exit_reason=?,
+                        gross_pnl_usd=?,fees_usd=?,funding_usd=?,net_pnl_usd=?,unrealized_pnl_usd=0 WHERE id=?
+                """, (now, exit_price, reason, gross, fees, funding, net, p["id"]))
+                self.ledger(now, "CLOSE", p["id"], reason + (" · isolated loss capped at margin" if capped else ""))
+                self.pending_liquidations.discard(p["id"])
+                return reason
+            elif p["unrealized_pnl_usd"] != net:
+                self.db.execute("UPDATE paper_positions SET unrealized_pnl_usd=? WHERE id=?", (net, p["id"]))
+                self.risk_state(now, self.account().equity)
+
+    def on_mark(self, symbol, mark, received):
+        self.fund(received)
+        previous = self.marks.get(symbol)
+        if ((previous is not None and mark.source_ts_ms < previous[1].source_ts_ms)
+                or mark.source_ts_ms > received + MAX_FUTURE_SKEW_MS):
+            return
+        self.marks[symbol] = (received, mark)
+        max_age = self.config["max_quote_age_ms"]
+        if received - mark.source_ts_ms > max_age:
+            return
+        positions = records(self.db, """
+            SELECT * FROM paper_positions WHERE status='OPEN' AND venue='binance'
+                AND market_type='perp' AND symbol=? AND liquidation_price IS NOT NULL AND opened_ts_ms<=?
+        """, (symbol, received))
+        if not positions:
+            return
+        position, = positions
+        liquidation = self.current_liquidation(position)
+        sign = 1 if position["direction"] == "LONG" else -1
+        if sign * (mark.price - liquidation) > 0 and position["id"] not in self.pending_liquidations:
+            return
+        quote = self.live_perp_quotes.get(symbol)
+        self.store.check_disk(received)
+        with transaction(self.db):
+            if position["id"] not in self.pending_liquidations:
+                self.db.execute("""
+                    INSERT INTO audit_log(ts_ms,actor,event_type,entity_type,entity_id,summary,details_json)
+                    VALUES (?,'SYSTEM','LIQUIDATION_TRIGGERED','position',?,'Mark crossed liquidation',
+                            json_object('mark_price',?,'liquidation_price',?,'source_ts_ms',?))
+                """, (received, position["id"], mark.price, liquidation, mark.source_ts_ms))
+                self.pending_liquidations.add(position["id"])
+            if (quote is not None and quote.received_ts_ms >= position["opened_ts_ms"]
+                    and quote_is_fresh(quote, received, max_age)):
+                return self.on_quote(quote, atomic=False, liquidation_at=received)
+
+    def fund(self, now):
+        boundary = now - now % FUNDING_INTERVAL
+        max_age = self.config["max_funding_age_ms"]
+        if self.settled_boundary is not None and boundary <= self.settled_boundary:
+            return
+        if now - boundary > max_age:
+            self.settled_boundary = boundary
+            return
+        self.store.check_disk(now)
+        with transaction(self.db):
+            positions = records(self.db, """
+                SELECT * FROM paper_positions WHERE status='OPEN' AND venue='binance'
+                    AND market_type='perp' AND opened_ts_ms<? AND NOT EXISTS (
+                      SELECT 1 FROM paper_equity_ledger WHERE position_id=paper_positions.id
+                      AND funding_boundary_ms=?)
+            """, (boundary, boundary))
+            for p in positions:
+                item = self.marks.get(p["symbol"])
+                if item is None or not (
+                        boundary - max_age <= item[1].source_ts_ms <= boundary
+                        and item[0] <= boundary
+                        and item[1].source_ts_ms <= item[0] + MAX_FUTURE_SKEW_MS
+                        and item[1].next_funding_ts_ms in (None, boundary)):
+                    LOG.warning("no eligible pre-boundary funding observation for %s at %d",
+                                p["symbol"], boundary)
+                    continue
+                received, mark = item
+                sign = 1 if p["direction"] == "LONG" else -1
+                payment = -sign * p["qty"] * mark.price * mark.funding_rate
+                self.db.execute("""
+                    UPDATE paper_positions SET funding_usd=funding_usd+?,
+                        unrealized_pnl_usd=unrealized_pnl_usd+? WHERE id=?
+                """, (payment, payment, p["id"]))
+                self.ledger(now, "FUNDING", p["id"],
+                            f"rate={mark.funding_rate} mark={mark.price} source_ms={mark.source_ts_ms} received_ms={received}",
+                            boundary)
+        self.settled_boundary = boundary

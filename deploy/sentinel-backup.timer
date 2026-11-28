@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Sentinel database backup
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 UTC
+Persistent=true
+Unit=sentinel-backup.service
+
+[Install]
+WantedBy=timers.target
