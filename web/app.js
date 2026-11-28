@@ -1250,10 +1250,10 @@ function ticketEstimate(p, payload, quote, limits, open, equity) {
   const depth = sign === 1 ? quote.ask_size : quote.bid_size;
   const maxRisk = Math.min(payload.risk_pct ?? limits.max_risk_pct, limits.max_risk_pct);
   const requestedMargin = payload.margin_usd;
-  const sizingLimit = requestedMargin == null ? ["Your " + maxRisk + "% risk limit", equity * maxRisk / 100 / loss]
-    : ["Margin you chose", requestedMargin * multiple / entry];
+  const riskLimit = ["Your " + maxRisk + "% risk limit", equity * maxRisk / 100 / loss];
   const candidates = [
-    sizingLimit,
+    riskLimit,
+    ...(requestedMargin == null ? [] : [["Margin you chose", requestedMargin * multiple / entry]]),
     ["Max position limit", equity * limits.max_position_notional_x * multiple / entry],
     ["Available margin", headroom / unitReserve],
     ["Order-book depth", Number.isFinite(depth) ? depth : 1e12],

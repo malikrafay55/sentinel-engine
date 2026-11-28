@@ -69,6 +69,14 @@ def account_state(db, starting, *, partials=None):
     return Account(balance, math.fsum((balance, unrealized)), opened)
 
 
+def execution_paused(db):
+    # Replay databases have no desk settings; only an explicit PAUSED blocks entries.
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_settings'").fetchone():
+        return False
+    row = db.execute("SELECT json_extract(value_json,'$') FROM runtime_settings WHERE key='execution_mode'").fetchone()
+    return bool(row) and row[0] == "PAUSED"
+
+
 def reserved_margin(db, excluding=None):
     return db.execute("""
         SELECT COALESCE(SUM(margin_used_usd + fees_usd),0)
@@ -126,7 +134,10 @@ def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage
     liquidate = opposite * (1 - sign * slip)
     entry_loss = sign * (entry - liquidate) + fee * (entry + liquidate)
     unit_reserve = entry / leverage + fee * entry + config["max_portfolio_notional_x"] * entry_loss
-    desired = (target_margin_usd * leverage / entry if target_margin_usd is not None else risk_budget / risk_unit)
+    # The risk limit always binds; a requested margin can only make the order smaller.
+    desired = risk_budget / risk_unit
+    if target_margin_usd is not None:
+        desired = min(desired, target_margin_usd * leverage / entry)
     qty = min(desired, max_position / entry, headroom / unit_reserve,
               quote.ask_size if sign == 1 else quote.bid_size)
     if not math.isfinite(qty) or qty <= 0:
@@ -225,6 +236,8 @@ class Paper:
             leverage, margin_mode = 1, "CROSS"
         elif type(leverage) is not int or not 1 <= leverage <= 100 or margin_mode not in MARGIN_MODES:
             raise ValueError("invalid paper leverage or margin mode")
+        if execution_paused(self.db):
+            return None, "EXECUTION_PAUSED"
         account = self.account()
         _, halted = self.risk_state(now, account.equity)
         if halted:

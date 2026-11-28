@@ -280,7 +280,7 @@ async def run_ingestion(store, config, seconds, enable_paper=False):
                                                                 exclusions_loader=radar.muted_movers),
                                                   name="crypto_movers")]
                     LOG.info("radar execution_mode=%s auto_execute_v1=%s",
-                             runtime_settings(store.db, utc_ms())["execution_mode"], config.get("auto_execute_v1", True))
+                             runtime_settings(store.db, utc_ms())["execution_mode"], config.get("auto_execute_v1", False))
                 else:
                     workers.append(group.create_task(poll_loop("news", store, news["poll_sec"], lambda: [
                         news_feed(session, source, url, news["max_entries_per_feed"])
