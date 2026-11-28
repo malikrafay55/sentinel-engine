@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refuse tracked secrets and databases
+        run: |
+          tracked="$(git ls-files | grep -P '(^|/)\.env$|(^|/)\.env\.(?!example$)|^data/secrets\.json$|\.db$|\.db\.gz$' || true)"
+          if [ -n "$tracked" ]; then
+            echo "These files must not be tracked:"
+            echo "$tracked"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m pip check
+
+      - name: SQLite version
+        run: .venv/bin/python -c "import sqlite3; print(sqlite3.sqlite_version)"
+
+      - name: Tests
+        run: .venv/bin/python -m pytest -q
+
+      - name: Migrations apply cleanly from 001
+        run: .venv/bin/python -m sentinel --check-migrations
+
+      - name: Frontend syntax
+        run: node --check web/app.js

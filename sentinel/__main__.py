@@ -335,8 +335,10 @@ def main():
     modes.add_argument("--backtest", action="store_true", help="replay public Binance historical bars")
     modes.add_argument("--report", action="store_true", help="report from an existing read-only database")
     modes.add_argument("--backup", action="store_true", help="make a verified online SQLite backup")
+    modes.add_argument("--check-migrations", action="store_true",
+                       help="rehearse pending migrations on a temporary copy of the database and print JSON")
     args = parser.parse_args()
-    offline = args.backtest or args.report or args.backup
+    offline = args.backtest or args.report or args.backup or args.check_migrations
     if (args.status or args.test_telegram or args.web or offline) and args.seconds is not None:
         parser.error("--seconds is only for ingestion")
     if (args.host is not None or args.port is not None) and not args.web:
@@ -345,8 +347,8 @@ def main():
             args.days, args.symbols, args.out, args.half_spread_bps, args.strategy_set,
             args.folds, args.risk_per_trade_pct, args.max_same_direction, args.end_ts_ms))):
         parser.error("historical replay options require --backtest")
-    if (args.db is not None or args.json_out is not None) and not args.report:
-        parser.error("--db and --json-out require --report")
+    if (args.json_out is not None and not args.report) or (args.db is not None and not (args.report or args.check_migrations)):
+        parser.error("--json-out requires --report; --db requires --report or --check-migrations")
     if not (args.paper or args.status or args.test_telegram or args.web or offline) and args.seconds is None:
         parser.error("ingestion-only mode requires --seconds")
     if args.test_telegram:
@@ -384,6 +386,12 @@ def main():
                     destination.write("\n")
             summary(outcome)
             return 0
+        if args.check_migrations:
+            from .storage import check_migrations
+
+            outcome = check_migrations(root / args.db if args.db is not None else db_path)
+            print(json.dumps(outcome, indent=2, allow_nan=False))
+            return 0 if outcome["status"] == "ok" else 1
         if args.backup:
             from .backup import backup
 

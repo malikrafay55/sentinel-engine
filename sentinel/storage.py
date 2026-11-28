@@ -2,8 +2,10 @@ import logging
 import re
 import shutil
 import sqlite3
+from contextlib import closing
 from dataclasses import astuple
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 DAY_MS = 86_400_000
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
@@ -82,6 +84,47 @@ def open_db(path, migrations=MIGRATIONS):
     except BaseException:
         db.close()
         raise
+
+
+def schema_versions(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='schema_migrations'").fetchone():
+        return []
+    return [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")]
+
+
+def check_migrations(source=None, migrations=MIGRATIONS):
+    """Rehearse pending migrations on a private copy. The source is only read, never written."""
+    source = Path(source) if source is not None else None
+    fresh = source is None or not source.exists()
+    result = {"status": "failed", "source": "fresh" if fresh else str(source), "previous_versions": [],
+              "applied_versions": [], "schema_version": None, "integrity": None,
+              "foreign_key_errors": None, "error": None}
+    with TemporaryDirectory(prefix="sentinel-migration-check-") as temporary:
+        copy = Path(temporary) / "rehearsal.db"
+        try:
+            if not fresh:
+                uri = source.resolve(strict=True).as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=5)) as src, \
+                        closing(sqlite3.connect(copy)) as dst:
+                    src.execute("PRAGMA query_only=ON")
+                    src.execute("PRAGMA busy_timeout=5000")
+                    src.backup(dst)
+                    result["previous_versions"] = schema_versions(dst)
+            with closing(open_db(copy, migrations)) as db:
+                after = schema_versions(db)
+                integrity = [row[0] for row in db.execute("PRAGMA integrity_check")]
+                foreign = [list(row) for row in db.execute("PRAGMA foreign_key_check")]
+        except (sqlite3.Error, ValueError, RuntimeError, OSError) as error:
+            result["error"] = f"{type(error).__name__}: {error}"
+            return result
+    result.update(applied_versions=[v for v in after if v not in result["previous_versions"]],
+                  schema_version=after[-1] if after else None, integrity=integrity, foreign_key_errors=foreign)
+    if integrity == ["ok"] and not foreign:
+        result["status"] = "ok"
+    else:
+        result["error"] = "integrity or foreign key check failed"
+    return result
+
 
 
 class Storage:
