@@ -1537,6 +1537,181 @@ function summary(label,value) {
   return item;
 }
 
+const QUOTE_SOURCES = {live_bbo:"Live order book", mover_rest_24hr:"24h mover price (delayed)",
+  equity_delayed:"Delayed stock quote"};
+const JOURNAL_TAGS = ["Clean Setup","Good Discipline","News Shock","Chased Entry","Tight Stop","Early Exit",
+  "Held Too Long","Liquidation Lesson"];
+let calibrationView = "detail";
+let reviewId = null;
+
+function bps(value) {
+  return Number.isFinite(value) ? number(value,1,true)+" bps" : "—";
+}
+
+function waited(ms) {
+  return Number.isFinite(ms) ? (ms < 1000 ? number(ms,0)+" ms" : duration(ms/1000,true)) : "—";
+}
+
+function reviewSummary(row) {
+  const tags = list(row.journal_tags);
+  if (!tags.length && !row.journal_note) return el("span","meta","Not reviewed");
+  return el("span","",tags.length ? tags.join(", ") : "Note only");
+}
+
+function sampleLabel(n) {
+  return n === 1 ? "1 trade" : number(n,0)+" trades";
+}
+
+function renderQuality() {
+  const q = snapshot.execution_quality;
+  const facts = $("quality-facts");
+  if (!q) {
+    text("quality-sample","Not available until the database is upgraded.");
+    return facts.replaceChildren();
+  }
+  text("quality-sample", q.sample_count === 0 ? "No fills recorded yet."
+    : q.low_sample ? "Low sample: "+sampleLabel(q.sample_count)+". Treat these as anecdotes, not evidence."
+    : sampleLabel(q.sample_count)+" with telemetry.");
+  const row = (label, value, title, note) => {
+    const item = el("div");
+    const term = el("dt","",label);
+    term.title = title;
+    const detail = el("dd","mono",value);
+    if (note) detail.append(el("small","meta"," "+note));
+    item.append(term,detail);
+    return item;
+  };
+  const drag = q.fee_funding_drag_pct;
+  facts.replaceChildren(
+    row("Approval to fill", waited(q.avg_approval_to_fill_ms),
+      "Average time from your approval or ticket to the paper fill. Automatic trades are excluded.",
+      q.approval_sample_count ? "n="+q.approval_sample_count : ""),
+    row("Entry drift", bps(q.avg_drift_bps),
+      "Average gap between the idea's reference price and the paper fill. Positive means you paid up; negative means a better fill.",
+      q.drift_sample_count ? "n="+q.drift_sample_count : ""),
+    row("Fills on delayed quotes", percent(q.delayed_fill_pct),
+      "Share of fills that used a delayed stock quote or the 24h mover price instead of a live order book.",
+      q.sample_count ? "n="+q.sample_count : ""),
+    row("Fees and funding drag", Number.isFinite(drag) ? number(drag,2,true)+"% of start" : "—",
+      "Fees paid minus funding received, against the starting balance. Positive is a cost.",
+      usd(q.total_fees_usd)+" fees, "+usd(q.total_funding_usd,true)+" funding"),
+  );
+}
+
+function renderReadiness() {
+  const r = snapshot.auto_readiness;
+  const checks = list(r?.checks);
+  text("readiness-summary", r ? checks.filter(c=>c.passed).length+" of "+checks.length+" passed" : "—");
+  table("readiness-body",checks,check=>[check.label,
+    [check.passed ? "Passed" : "Not yet", check.passed ? "green-text" : "amber-text"], [check.detail,"meta"]],
+    3,"Not available until the database is upgraded");
+}
+
+function readinessText(r) {
+  const checks = list(r?.checks);
+  if (!checks.length) return "";
+  if (r.ready) return "Readiness: all "+checks.length+" checks passed.";
+  return "Readiness: "+checks.filter(c=>c.passed).length+" of "+checks.length+" checks passed. Not yet: "
+    + checks.filter(c=>!c.passed).map(c=>c.label.toLowerCase()).join(", ")+".";
+}
+
+const CALIBRATION_NAMES = {
+  by_score_bucket:["Score", row => "Score "+row.bucket],
+  by_trigger:["Signal type", row => ({CATALYST:"News Catalysts", MOVER:"Crypto Movers"}[row.trigger_type]
+    ?? ideaName(row.trigger_type))],
+  by_decision:["Decision", row => ({APPROVED:"Trades you approved", REJECTED:"Ideas you skipped",
+    EXPIRED:"Ideas that expired"}[row.decision])],
+};
+
+function renderCalibration() {
+  selected("[data-calibration]","calibration",calibrationView);
+  const views = snapshot.calibration;
+  const detail = calibrationView === "detail" || !views;
+  const outcomes = list(snapshot.outcome_summary);
+  $("outcome-table").hidden = !detail || !outcomes.length;
+  $("calibration-table").hidden = detail;
+  const note = $("calibration-note");
+  note.hidden = detail;
+  if (detail) {
+    $("outcome-empty").hidden = outcomes.some(row => row.resolved_count);
+    return;
+  }
+  const items = list(views[calibrationView]);
+  $("outcome-empty").hidden = items.some(row => row.resolved_count);
+  const [heading, name] = CALIBRATION_NAMES[calibrationView];
+  text("calibration-group", heading);
+  note.textContent = "Hit rates appear once a group has "+views.rate_threshold+" observed ideas. Under "
+    + views.low_sample_threshold+" they are labelled low sample."
+    + (calibrationView === "by_decision" ? " Skipped and expired ideas are hypothetical outcomes, so this comparison is selection biased." : "");
+  table("calibration-body",items,row=>[name(row),[row.resolved_count+" / "+row.count,"num"],
+    [percent(row.target_hit_pct),"num"],[percent(row.stop_hit_pct),"num"],[percent(row.avg_4h_pct,true),"num"],
+    [percent(row.avg_mfe_pct,true),"num"],[percent(row.avg_mae_pct,true),"num"],
+    [row.rates_withheld ? "Too few to rate" : row.low_sample ? "Low sample" : "", row.low_sample ? "amber-text" : ""]],
+    8,"No observed ideas yet");
+}
+
+function openReview(id) {
+  const trade = list(snapshot?.closed_positions).find(row => row.id === id);
+  if (!trade) return notify("That trade is no longer in the latest 50 closed trades",true);
+  reviewId = id;
+  text("review-title","Trade #"+trade.id+" "+trade.symbol+" "+lower(trade.direction));
+  const fact = (label,value) => { const item = el("div"); item.append(el("dt","",label),el("dd","mono",value)); return item; };
+  $("review-facts").replaceChildren(
+    fact("Entry / exit", price(trade.entry_price)+" / "+price(trade.exit_price)),
+    fact("Exit reason", trade.exit_reason ?? "—"),
+    fact("Net P&L", usd(trade.net_pnl_usd,true)),
+    fact("Entry drift (simulated)", bps(trade.ref_to_fill_drift_bps)),
+    fact("Entry quote", QUOTE_SOURCES[trade.entry_quote_source] ?? "Not recorded"),
+    fact("Quote age at fill", waited(trade.entry_quote_age_ms)),
+    fact("Approval to fill", waited(trade.approval_to_fill_ms)),
+  );
+  const partials = list(trade.partials);
+  $("review-partials").replaceChildren(...(partials.length ? [el("p","meta","Partial trims"),
+    ...partials.map(p => el("p","meta mono",stamp(p.ts_ms)+"  "+number(p.close_pct,0)+"% at "+price(p.exit_price)
+      +", "+usd(p.net_pnl_usd,true)))] : []));
+  const chosen = new Set(list(trade.journal_tags));
+  $("review-tag-list").replaceChildren(...JOURNAL_TAGS.map(tag => {
+    const label = el("label");
+    const box = el("input");
+    box.type = "checkbox"; box.value = tag; box.checked = chosen.has(tag);
+    box.addEventListener("change",limitReviewTags);
+    label.append(box," "+tag);
+    return label;
+  }));
+  limitReviewTags();
+  $("review-note").value = trade.journal_note ?? "";
+  $("review-error").hidden = true;
+  $("trade-review").showModal();
+}
+
+function limitReviewTags() {
+  const boxes = nodes("#review-tag-list input");
+  const full = boxes.filter(box => box.checked).length >= 5;
+  for (const box of boxes) box.disabled = full && !box.checked;
+}
+
+async function saveReview(event) {
+  event.preventDefault();
+  if (reviewId === null) return;
+  const payload = {tags:nodes("#review-tag-list input").filter(box=>box.checked).map(box=>box.value),
+    note:$("review-note").value};
+  $("review-save").disabled = true;
+  try {
+    const saved = await post("/api/positions/"+reviewId+"/journal",payload);
+    const trade = list(snapshot?.closed_positions).find(row => row.id === saved.id);
+    if (trade) Object.assign(trade,{journal_tags:saved.journal_tags, journal_note:saved.journal_note});
+    $("trade-review").close();
+    renderJournal();
+    notify("Trade review saved");
+  } catch (error) {
+    const message = $("review-error");
+    message.textContent = error.message;
+    message.hidden = false;
+  } finally {
+    $("review-save").disabled = false;
+  }
+}
+
 function renderJournal() {
   const trades = list(snapshot.closed_positions);
   const score = snapshot.account?.scorecard;
@@ -1544,15 +1719,18 @@ function renderJournal() {
   $("closed-summary").replaceChildren(summary("Total closed", number(score?.trades_total,0)),
     summary("Total net P&L", usd(score?.net_pnl_total_usd,true)),
     summary("Fees / funding · displayed trades", usd(sum("fees_usd"))+" / "+usd(sum("funding_usd"),true)));
-  table("closed-body",trades,row=>[[stamp(row.closed_ts_ms),"mono"],["#"+row.id+" "+row.symbol,"mono"],
+  table("closed-body",trades,row=>[[stamp(row.closed_ts_ms),"mono"],
+    [action("#"+row.id+" "+row.symbol,()=>openReview(row.id),"link-button mono"),"mono"],
     badge(row.direction,row.direction === "LONG" ? "emerald" : "rose"),
     row.exit_reason === "LIQUIDATION" ? badge("Liquidation", "rose") : row.exit_reason,
     [price(row.entry_price)+" / "+price(row.exit_price),"num"],tradeLeverage(row),
     [usd(row.fees_usd)+" / "+usd(row.funding_usd,true),"num"],
-    [usd(row.net_pnl_usd,true),"num "+tone(row.net_pnl_usd)]],8,"No closed paper trades");
+    [usd(row.net_pnl_usd,true),"num "+tone(row.net_pnl_usd)],
+    [reviewSummary(row),"review-cell"]],9,"No closed paper trades");
+  renderQuality();
+  renderReadiness();
+  renderCalibration();
   const outcomes = list(snapshot.outcome_summary);
-  $("outcome-empty").hidden = outcomes.some(row => row.resolved_count);
-  $("outcome-table").hidden = !outcomes.length;
   table("outcome-body", outcomes, row => [
     ({CATALYST:"News Catalysts", MOVER:"Crypto Movers"}[row.trigger_type] ?? ideaName(row.trigger_type)),
     {APPROVED:"Trades You Approved", REJECTED:"Ideas You Rejected", EXPIRED:"Ideas That Expired"}[row.decision],
@@ -1986,6 +2164,7 @@ function renderSettings() {
     AUTO:"Automatic paper trades use 1x. Choose leverage on a perpetual ticket you approve yourself.",
     PAUSED:"New entries wait. Stops and exits for open trades still run.",
   }[draftMode ?? state?.execution_mode] ?? "");
+  text("mode-readiness", readinessText(snapshot.auto_readiness));
   $("save-engine").disabled = !engineDirty || engineBusy || !state;
   $("reset-engine").disabled = $("save-engine").disabled;
   globalBadge("dirty",engineBusy ? "Saving" : engineDirty ? "Unsaved changes" : state ? "Saved" : "Waiting for settings",
@@ -2021,7 +2200,11 @@ async function saveEngine(event) {
   if (payload.execution_mode === "AUTO" && currentSettings().execution_mode !== "AUTO") {
     const detail = "Minimum score: " + payload.auto_min_score + "\nDaily auto cap: " + payload.auto_max_daily_trades
       + "\nGap chasing: " + (payload.auto_allow_gap_chase ? "Allowed" : "Blocked");
-    if (!await confirmAction("Enable automatic paper execution?",detail,"Enable AUTO")) return;
+    const readiness = snapshot.auto_readiness;
+    const caution = readiness && !readiness.ready ? "\n\nThe readiness checks have not all passed:\n"
+      + list(readiness.checks).filter(c=>!c.passed).map(c=>c.label+": "+c.detail).join("\n")
+      + "\nYou can still enable AUTO. It stays paper only." : "";
+    if (!await confirmAction("Enable automatic paper execution?",detail+(readiness?.ready ? "\n\n"+readinessText(readiness) : caution),"Enable AUTO")) return;
   }
   engineBusy = true;
   renderSettings();
@@ -2116,8 +2299,10 @@ function csvCell(value) {
 function downloadCSV(kind) {
   if (!snapshot) return notify("No snapshot available to export",true);
   const exports = {
-    closed:[list(snapshot.closed_positions),["id","symbol","direction","opened_ts_ms","closed_ts_ms","qty","entry_price","exit_price","margin_mode","leverage","margin_used_usd",
-      "exit_reason","gross_pnl_usd","fees_usd","funding_usd","net_pnl_usd"]],
+    closed:[list(snapshot.closed_positions).map(row=>({...row,journal_tags:list(row.journal_tags).join("; ")})),
+      ["id","symbol","direction","opened_ts_ms","closed_ts_ms","qty","entry_price","exit_price","margin_mode","leverage","margin_used_usd",
+      "exit_reason","gross_pnl_usd","fees_usd","funding_usd","net_pnl_usd","approval_to_fill_ms","ref_to_fill_drift_bps",
+      "entry_quote_source","entry_quote_age_ms","journal_tags","journal_note"]],
     proposals:[list(snapshot.proposals).filter(row=>row.status!=="PENDING"),
       ["id","status","execution_origin","symbol","asset_class","direction","trigger_type","composite_score","created_ts_ms",
         "decided_ts_ms","ref_price","stop_loss","take_profit","headline","rationale","decision_note","position_id"]],
@@ -2160,7 +2345,7 @@ document.addEventListener("keydown",event=>{
     return;
   }
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || $("confirm-dialog").open || $("order-ticket").open
-      || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
+      || $("trade-review").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
   if (/^[1-5]$/.test(event.key)) {
     event.preventDefault();
     showView(viewNames[Number(event.key)-1]);
@@ -2369,6 +2554,13 @@ $("pref-notification").addEventListener("change",async event=>{
     notify("Browser notifications unavailable",true);
   }
 });
+for (const button of nodes("[data-calibration]")) button.addEventListener("click",()=>{
+  calibrationView = button.dataset.calibration;
+  if (snapshot) renderCalibration();
+});
+$("review-form").addEventListener("submit",saveReview);
+for (const id of ["review-close","review-cancel"]) $(id).addEventListener("click",()=>$("trade-review").close());
+$("trade-review").addEventListener("close",()=>{ reviewId = null; });
 for (const button of nodes("[data-export]")) button.addEventListener("click",()=>downloadCSV(button.dataset.export));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) revalidate(); });
 window.addEventListener("online", revalidate);
