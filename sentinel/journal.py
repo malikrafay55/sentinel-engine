@@ -56,15 +56,17 @@ def _mean(values):
     return (math.fsum(values) / len(values) if values else None), len(values)
 
 
-def execution_quality(db, starting_balance):
-    measured = records(db, """
+def execution_quality(db, starting_balance, season_id=None):
+    scope, params = ("", ()) if season_id is None else (" AND season_id=?", (season_id,))
+    measured = records(db, f"""
         SELECT approval_to_fill_ms,ref_to_fill_drift_bps,entry_quote_source,entry_quote_age_ms
-        FROM paper_positions WHERE entry_quote_source IS NOT NULL
-    """)
+        FROM paper_positions WHERE entry_quote_source IS NOT NULL{scope}
+    """, params)
     approval, approval_n = _mean(row["approval_to_fill_ms"] for row in measured)
     drift, drift_n = _mean(row["ref_to_fill_drift_bps"] for row in measured)
     age, age_n = _mean(row["entry_quote_age_ms"] for row in measured)
-    fees, funding = db.execute("SELECT TOTAL(fees_usd),TOTAL(funding_usd) FROM paper_positions").fetchone()
+    fees, funding = db.execute(f"SELECT TOTAL(fees_usd),TOTAL(funding_usd) FROM paper_positions WHERE 1{scope}",
+                               params).fetchone()
     count = len(measured)
     return {
         "sample_count": count, "low_sample": count < LOW_SAMPLE,

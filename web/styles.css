@@ -437,3 +437,18 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .chart-empty { display:grid; place-items:center; height:100%; margin:0; }
 #ticket-chart-wrap { margin-bottom:10px; }
 #manage-chart-wrap { margin-bottom:10px; }
+
+/* Phase 14D seasons and what-if lab */
+.season-label { font-size:13px; color:var(--muted); font-weight:400; margin-left:6px; }
+.whatif-form { display:flex; flex-wrap:wrap; gap:12px 28px; align-items:flex-end; margin:10px 0; }
+.whatif-form .form-row { flex:0 1 auto; margin:0; }
+.whatif-form .range-group { width:230px; }
+.whatif-form .segment { display:inline-flex; width:auto; }
+.whatif-form .chips { display:flex; flex-wrap:wrap; gap:2px; }
+.whatif-form .toggle-row { margin:0; min-height:31px; align-items:center; }
+.whatif-form .actions { flex-basis:100%; }
+.field-label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
+#whatif-results, #whatif-triggers { margin-top:10px; }
+#season-dialog { max-width:440px; width:calc(100vw - 32px); }
+#season-dialog form { display:grid; gap:10px; }
+#season-dialog textarea { resize:vertical; }

@@ -389,6 +389,7 @@ const inFlightClose = new Set();
 const queuedClose = new Set();
 
 function renderDesk() {
+  renderSeasons();
   const account = snapshot.account || {};
   const score = account.scorecard || {};
   const equity = usd(account.equity_usd);
@@ -1894,8 +1895,8 @@ function renderCalibration() {
 }
 
 function openReview(id) {
-  const trade = list(snapshot?.closed_positions).find(row => row.id === id);
-  if (!trade) return notify("That trade is no longer in the latest 50 closed trades",true);
+  const trade = findClosedTrade(id);
+  if (!trade) return notify("That trade is no longer in the latest closed trades",true);
   reviewId = id;
   text("review-title","Trade #"+trade.id+" "+trade.symbol+" "+lower(trade.direction));
   const fact = (label,value) => { const item = el("div"); item.append(el("dt","",label),el("dd","mono",value)); return item; };
@@ -1941,7 +1942,7 @@ async function saveReview(event) {
   $("review-save").disabled = true;
   try {
     const saved = await post("/api/positions/"+reviewId+"/journal",payload);
-    const trade = list(snapshot?.closed_positions).find(row => row.id === saved.id);
+    const trade = findClosedTrade(saved.id);
     if (trade) Object.assign(trade,{journal_tags:saved.journal_tags, journal_note:saved.journal_note});
     $("trade-review").close();
     renderJournal();
@@ -1955,12 +1956,177 @@ async function saveReview(event) {
   }
 }
 
+// Phase 14D: seasons, all-time journal and the what-if lab.
+let tradeScope = "season";
+let allTrades = null;
+let allTradesAt = 0;
+let whatIf = {lookback: 30, result: null, busy: false};
+
+function journalTrades() {
+  return tradeScope === "all" && allTrades ? allTrades : list(snapshot?.closed_positions);
+}
+
+function findClosedTrade(id) {
+  return list(snapshot?.closed_positions).find(row => row.id === id) ?? list(allTrades).find(row => row.id === id);
+}
+
+async function loadAllTrades(force = false) {
+  if (!force && allTrades && Date.now() - allTradesAt < 30000) return;
+  try {
+    const response = await fetch("/api/journal/trades?scope=all");
+    const body = await response.json();
+    if (!response.ok) throw Error(body?.error || "HTTP " + response.status);
+    allTrades = list(body.trades);
+    allTradesAt = Date.now();
+  } catch (error) {
+    notify("Couldn't load all-time trades: " + error.message, true);
+    tradeScope = "season";
+  }
+  renderJournal();
+}
+
+function seasonName(season) {
+  return season ? season.name : "—";
+}
+
+function renderSeasons() {
+  const season = snapshot.active_season;
+  const label = $("season-label");
+  label.hidden = !season || season.season_number <= 1;
+  label.textContent = season ? "Season " + season.season_number : "";
+  text("scope-season", season ? "Current Season (Season " + season.season_number + ")" : "Current Season");
+  selected("[data-trade-scope]", "tradeScope", tradeScope);
+  text("season-name", seasonName(season));
+  text("season-start", season ? stamp(season.started_ts_ms) : "—");
+  text("season-balance", season ? usd(season.starting_balance_usd) : "—");
+  const busy = list(snapshot.open_positions).length > 0
+    || list(snapshot.proposals).some(row => row.status === "APPROVED");
+  $("season-new").disabled = !season || busy;
+  text("season-help", !season ? "Seasons start after the engine applies the latest database update."
+    : busy ? "Close every open trade and let queued orders finish before starting a new season."
+    : "Archives this season's results and starts a fresh paper balance. Past trades stay in the Journal under All-Time.");
+  const past = list(snapshot.seasons).filter(row => row.ended_ts_ms !== null);
+  $("past-seasons").hidden = list(snapshot.seasons).length < 2;
+  table("seasons-body", past, row => [row.name, [stamp(row.started_ts_ms).slice(0, 10) + " to " + stamp(row.ended_ts_ms).slice(0, 10), "mono"],
+    [usd(row.starting_balance_usd), "num"], [usd(row.ending_equity_usd), "num"],
+    [usd(row.net_pnl_usd, true), "num " + tone(row.net_pnl_usd)], [number(row.trades_closed, 0), "num"],
+    [percent(row.win_rate_pct), "num"], [number(row.profit_factor), "num"], [percent(row.max_drawdown_pct), "num"]],
+    9, "No past seasons");
+}
+
+function openSeasonDialog() {
+  const season = snapshot?.active_season;
+  if (!season) return;
+  $("season-input-name").value = "Season " + (season.season_number + 1);
+  $("season-input-balance").value = season.starting_balance_usd;
+  $("season-input-note").value = "";
+  text("season-error", "");
+  $("season-dialog").showModal();
+}
+
+async function submitSeason(event) {
+  event.preventDefault();
+  const payload = {name: $("season-input-name").value.trim(), starting_balance_usd: $("season-input-balance").valueAsNumber,
+    note: $("season-input-note").value};
+  if (!payload.name || !(payload.starting_balance_usd >= 100 && payload.starting_balance_usd <= 1e7)) {
+    return text("season-error", "Enter a name and a starting balance from $100 to $10,000,000.");
+  }
+  if (!await confirmAction("Archive " + seasonName(snapshot.active_season) + "?", "Its results are saved and the desk "
+    + "starts " + payload.name + " with " + usd(payload.starting_balance_usd) + " on Manual Review.", "Start Season", true)) return;
+  $("season-confirm").disabled = true;
+  try {
+    const result = await post("/api/seasons/reset", payload);
+    $("season-dialog").close();
+    allTrades = null;
+    notify(result.active_season.name + " started. " + result.archived_season.name + " is archived.");
+    await refresh();
+  } catch (error) {
+    text("season-error", error.message);
+  } finally {
+    $("season-confirm").disabled = false;
+  }
+}
+
+function whatIfPayload() {
+  const pressed = name => nodes(`[data-whatif-${name}][aria-pressed="true"]`).map(button => button.dataset["whatif" + name[0].toUpperCase() + name.slice(1)]);
+  return {min_score: $("whatif-score").valueAsNumber || 0, triggers: pressed("trigger"), asset_classes: pressed("asset"),
+    exclude_gap_warning: $("whatif-gap").checked, exclude_event_risk: $("whatif-event").checked,
+    lookback_days: whatIf.lookback === "all" ? null : Number(whatIf.lookback)};
+}
+
+function signed(value, digits = 2, suffix = "") {
+  return Number.isFinite(value) ? (value > 0 ? "+" : "") + number(value, digits) + suffix : "—";
+}
+
+async function runWhatIf(event) {
+  event?.preventDefault();
+  if (whatIf.busy) return;
+  whatIf.busy = true;
+  $("whatif-run").disabled = true;
+  text("whatif-message", "Running…");
+  try {
+    whatIf.result = await post("/api/calibration/simulate", whatIfPayload());
+    text("whatif-message", "");
+  } catch (error) {
+    whatIf.result = null;
+    text("whatif-message", error.message);
+  } finally {
+    whatIf.busy = false;
+    $("whatif-run").disabled = false;
+    renderWhatIf();
+  }
+}
+
+function renderWhatIf() {
+  const result = whatIf.result;
+  $("whatif-results").hidden = $("whatif-triggers").hidden = !result;
+  $("whatif-apply").disabled = !result;
+  const sample = $("whatif-sample");
+  sample.textContent = result ? (result.low_sample ? "Low sample (" + result.resolved_count + " under 30)"
+    : result.resolved_count + " resolved ideas") : "";
+  sample.className = "meta " + (result?.low_sample ? "amber-text" : "");
+  if (!result) return;
+  const base = result.baseline;
+  const rows = [
+    ["Matched ideas", number(result.matched_total, 0), number(base.matched_total, 0), signed(result.matched_total - base.matched_total, 0)],
+    ["Resolved ideas", number(result.resolved_count, 0), number(base.resolved_count, 0), signed(result.resolved_count - base.resolved_count, 0)],
+    ["Target hit", percent(result.target_hit_rate_pct), percent(base.target_hit_rate_pct), signed(result.delta_vs_baseline.target_hit_rate_pct, 1, " pts")],
+    ["Avg net R", signed(result.avg_net_r, 2, "R"), signed(base.avg_net_r, 2, "R"), signed(result.delta_vs_baseline.avg_net_r, 2, "R")],
+    ["Est. return at " + number(result.filters.risk_per_trade_pct, 1) + "% risk", signed(result.hypothetical_return_pct, 1, "%"),
+      signed(base.hypothetical_return_pct, 1, "%"), signed(result.delta_vs_baseline.hypothetical_return_pct, 1, " pts")],
+    ["Worst loss streak", number(result.max_consecutive_losses, 0), number(base.max_consecutive_losses, 0),
+      signed(result.max_consecutive_losses - base.max_consecutive_losses, 0)],
+    ["Avg best / worst move", percent(result.avg_mfe_pct, true) + " / " + percent(result.avg_mae_pct, true),
+      percent(base.avg_mfe_pct, true) + " / " + percent(base.avg_mae_pct, true), ""],
+  ];
+  table("whatif-body", rows, row => [row[0], [row[1], "num"], [row[2], "num"], [row[3], "num"]], 4, "No ideas");
+  const triggers = Object.entries(result.by_trigger ?? {});
+  table("whatif-trigger-body", triggers, ([key, row]) => [ideaName(key), [row.resolved_count + " / " + row.matched_total, "num"],
+    [percent(row.target_hit_rate_pct), "num"], [signed(row.avg_net_r, 2, "R"), "num"], [signed(row.total_net_r, 2, "R"), "num"],
+    [row.low_sample ? "Low sample" : "", row.low_sample ? "amber-text" : ""]], 6, "No matching ideas");
+}
+
+function applyWhatIf() {
+  const result = whatIf.result;
+  if (!result) return;
+  showView("settings");
+  $("min-score").value = Math.round(result.filters.min_score);
+  $("min-score-range").value = Math.round(result.filters.min_score);
+  $("gap-chase").checked = !result.filters.exclude_gap_warning;
+  updateEngineDraft();
+  notify("Draft thresholds filled in Settings. Review them, then Save Engine Controls.");
+}
+
 function renderJournal() {
-  const trades = list(snapshot.closed_positions);
+  renderSeasons();
+  if (tradeScope === "all" && Date.now() - allTradesAt > 30000) loadAllTrades();
+  const trades = journalTrades();
+  const allTime = tradeScope === "all" && allTrades;
   const score = snapshot.account?.scorecard;
   const sum = key => trades.length ? trades.reduce((v,t) => v + (t[key] ?? 0),0) : (score?.trades_total === 0 ? 0 : null);
-  $("closed-summary").replaceChildren(summary("Total closed", number(score?.trades_total,0)),
-    summary("Total net P&L", usd(score?.net_pnl_total_usd,true)),
+  $("closed-summary").replaceChildren(summary(allTime ? "All-time closed" : "Total closed",
+      number(allTime ? trades.length : score?.trades_total,0)),
+    summary(allTime ? "All-time net P&L" : "Total net P&L", usd(allTime ? sum("net_pnl_usd") : score?.net_pnl_total_usd,true)),
     summary("Fees / funding · displayed trades", usd(sum("fees_usd"))+" / "+usd(sum("funding_usd"),true)));
   table("closed-body",trades,row=>[[stamp(row.closed_ts_ms),"mono"],
     [action("#"+row.id+" "+row.symbol,()=>openReview(row.id),"link-button mono"),"mono"],
@@ -2400,6 +2566,7 @@ $("configure-indicators").addEventListener("click",()=>{
   $("indicator-settings").scrollIntoView({block:"start"});
 });
 function renderSettings() {
+  renderSeasons();
   renderIntegrations();
   renderIndicators();
   const state = currentSettings();
@@ -2603,7 +2770,7 @@ document.addEventListener("keydown",event=>{
     return;
   }
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || $("confirm-dialog").open || $("order-ticket").open
-      || $("trade-review").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
+      || $("trade-review").open || $("season-dialog").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
   if (/^[1-5]$/.test(event.key)) {
     event.preventDefault();
     showView(viewNames[Number(event.key)-1]);
@@ -2814,6 +2981,24 @@ $("pref-notification").addEventListener("change",async event=>{
     notify("Browser notifications unavailable",true);
   }
 });
+for (const button of nodes("[data-trade-scope]")) button.addEventListener("click",()=>{
+  tradeScope = button.dataset.tradeScope;
+  if (tradeScope === "all") loadAllTrades(true); else renderJournal();
+});
+for (const button of nodes("[data-whatif-trigger],[data-whatif-asset]")) button.addEventListener("click",()=>{
+  button.setAttribute("aria-pressed", String(button.getAttribute("aria-pressed") !== "true"));
+});
+for (const button of nodes("[data-whatif-lookback]")) button.addEventListener("click",()=>{
+  whatIf.lookback = button.dataset.whatifLookback;
+  selected("[data-whatif-lookback]", "whatifLookback", whatIf.lookback);
+});
+$("whatif-score-range").addEventListener("input",()=>{ $("whatif-score").value=$("whatif-score-range").value; });
+$("whatif-score").addEventListener("input",()=>{ if ($("whatif-score").validity.valid) $("whatif-score-range").value=$("whatif-score").value; });
+$("whatif-form").addEventListener("submit",runWhatIf);
+$("whatif-apply").addEventListener("click",applyWhatIf);
+$("season-new").addEventListener("click",openSeasonDialog);
+$("season-cancel").addEventListener("click",()=>$("season-dialog").close());
+$("season-form").addEventListener("submit",submitSeason);
 for (const button of nodes("[data-chart-interval]")) button.addEventListener("click",()=>{
   const view = chartView[button.dataset.chartScope];
   view.interval = button.dataset.chartInterval;

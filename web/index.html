@@ -35,7 +35,7 @@
   <main id="workspace" class="shell">
     <section id="view-desk" class="workspace" role="tabpanel" aria-labelledby="tab-desk">
       <div class="desk-context">
-        <h1>Paper Desk <span id="regime-badge"></span></h1>
+        <h1>Paper Desk <span id="regime-badge"></span> <span id="season-label" class="season-label" hidden></span></h1>
         <div class="head-group">
           <span id="desk-event" class="badge event-risk" hidden></span>
           <span id="desk-timestamp" class="snapshot-clock">Waiting for snapshot</span>
@@ -166,9 +166,30 @@
           <p class="meta">Advisory only. It never changes the trading mode. You decide when to switch to AUTO.</p>
         </article>
         <article class="card s12">
-          <div class="card-head"><h2>Closed Paper Trades</h2></div>
+          <div class="card-head"><h2>Closed Paper Trades</h2>
+            <div class="segment" role="group" aria-label="Closed trades scope"><button type="button" data-trade-scope="season" aria-pressed="true" id="scope-season">Current Season</button><button type="button" data-trade-scope="all" aria-pressed="false">All-Time</button></div></div>
           <div id="closed-summary" class="summary-strip"></div>
           <div class="table-scroll scroll-card"><table aria-label="Closed paper trades"><thead><tr><th>Closed</th><th>ID / Symbol</th><th>Side</th><th>Exit</th><th class="num">Entry / Exit</th><th>Leverage</th><th class="num">Fees / Funding</th><th class="num">Net P&amp;L</th><th>Review</th></tr></thead><tbody id="closed-body"></tbody></table></div>
+        </article>
+        <article id="past-seasons" class="card s12" hidden>
+          <div class="card-head"><h2>Past Seasons</h2></div>
+          <div class="table-scroll"><table aria-label="Past paper seasons"><thead><tr><th>Season</th><th>Dates</th><th class="num">Start</th><th class="num">End equity</th><th class="num">Net P&amp;L</th><th class="num">Trades</th><th class="num">Win rate</th><th class="num">Profit factor</th><th class="num">Max drawdown</th></tr></thead><tbody id="seasons-body"></tbody></table></div>
+        </article>
+        <article class="card s12" id="whatif-lab">
+          <div class="card-head"><h2>What-If Lab</h2><span id="whatif-sample" class="meta" role="status"></span></div>
+          <p class="meta">Replays past trade ideas under stricter filters, using their tracked outcomes rather than real fills. Each idea counts as +target R at its target, −1R at its stop, or its 24h move in R, minus round-trip costs.</p>
+          <form id="whatif-form" class="whatif-form">
+            <div class="form-row"><label for="whatif-score">Minimum score</label><div class="range-group"><input id="whatif-score-range" type="range" min="0" max="100" step="1" value="0" aria-label="Minimum score slider"><input id="whatif-score" type="number" min="0" max="100" step="1" value="0"></div></div>
+            <div class="form-row"><span class="field-label">Idea types</span><div class="chips" role="group" aria-label="Idea types"><button type="button" data-whatif-trigger="CATALYST" aria-pressed="false">Catalyst</button><button type="button" data-whatif-trigger="CONFLUENCE" aria-pressed="false">Confluence</button><button type="button" data-whatif-trigger="MOVER" aria-pressed="false">Mover</button><button type="button" data-whatif-trigger="TECHNICAL" aria-pressed="false">Technical</button></div></div>
+            <div class="form-row"><span class="field-label">Assets</span><div class="chips" role="group" aria-label="Assets"><button type="button" data-whatif-asset="crypto" aria-pressed="false">Crypto</button><button type="button" data-whatif-asset="equity" aria-pressed="false">Stocks</button></div></div>
+            <div class="form-row"><span class="field-label">Lookback</span><div class="segment" role="group" aria-label="Lookback"><button type="button" data-whatif-lookback="7" aria-pressed="false">7D</button><button type="button" data-whatif-lookback="30" aria-pressed="true">30D</button><button type="button" data-whatif-lookback="all" aria-pressed="false">All</button></div></div>
+            <label class="toggle-row"><input id="whatif-gap" class="switch" type="checkbox"><span>Skip gap warnings</span></label>
+            <label class="toggle-row"><input id="whatif-event" class="switch" type="checkbox"><span>Skip event risk</span></label>
+            <div class="actions"><button id="whatif-run" class="button primary" type="submit">Run Simulation</button><button id="whatif-apply" class="button" type="button" disabled>Apply Thresholds to Settings</button></div>
+          </form>
+          <p id="whatif-message" class="meta" role="status"></p>
+          <div id="whatif-results" class="table-scroll" hidden><table aria-label="What-if results versus all ideas"><thead><tr><th>Measure</th><th class="num">Filtered</th><th class="num">All ideas</th><th class="num">Difference</th></tr></thead><tbody id="whatif-body"></tbody></table></div>
+          <div id="whatif-triggers" class="table-scroll" hidden><table aria-label="What-if results by idea type"><thead><tr><th>Idea type</th><th class="num">Resolved / matched</th><th class="num">Target hit</th><th class="num">Avg net R</th><th class="num">Total net R</th><th>Sample</th></tr></thead><tbody id="whatif-trigger-body"></tbody></table></div>
         </article>
         <article class="card s12">
           <div class="card-head"><h2>Signal Accuracy (Shadow Tracker)</h2>
@@ -224,6 +245,12 @@
           <dl class="facts"><div><dt>Starting balance</dt><dd id="guard-start">—</dd></div><div><dt>Down from peak</dt><dd id="guard-dd">—</dd></div><div><dt>Drawdown halt</dt><dd class="mono">15%</dd></div><div><dt>Today's loss</dt><dd id="guard-day" class="mono">—</dd></div><div><dt>This week's loss</dt><dd id="guard-week" class="mono">—</dd></div><div><dt>Safety status</dt><dd id="guard-state">—</dd></div></dl>
           <button id="settings-flatten" class="button ghost-danger" type="button">Flatten All &amp; Pause</button>
           <p class="meta">Queues a full close for every open paper trade at the next quote and switches the desk to Paused.</p>
+        </article>
+        <article class="card s6" id="season-settings">
+          <div class="card-head"><h2>Paper Account &amp; Seasons</h2></div>
+          <dl class="facts"><div><dt>Active season</dt><dd id="season-name">—</dd></div><div><dt>Started</dt><dd id="season-start" class="mono">—</dd></div><div><dt>Starting balance</dt><dd id="season-balance" class="mono">—</dd></div></dl>
+          <button id="season-new" class="button" type="button" aria-haspopup="dialog">Start New Paper Season</button>
+          <p id="season-help" class="meta">Archives this season's results and starts a fresh paper balance. Past trades stay in the Journal under All-Time.</p>
         </article>
         <article class="card s6">
           <div class="card-head"><h2>Default Leverage &amp; Margin Mode</h2></div>
@@ -476,6 +503,17 @@
       <label id="integration-clear-row" class="toggle-row" hidden><input type="checkbox" class="switch" id="integration-clear">Clear saved credentials or endpoint</label>
       <p id="integration-error" class="meta rose-text" role="status" hidden></p>
       <div class="actions margin-footer"><button id="integration-cancel" class="button" type="button">Cancel</button><button id="integration-save" class="button primary" type="submit">Save Integration</button></div>
+    </form>
+  </dialog>
+  <dialog id="season-dialog" aria-labelledby="season-dialog-title">
+    <form id="season-form">
+      <div class="card-head"><div><div class="meta">Paper account</div><h2 id="season-dialog-title">Start New Paper Season</h2></div><button id="season-cancel" class="button" type="button" aria-label="Close new season">×</button></div>
+      <p class="meta">The current season is archived with its final results. Its trades stay in the Journal. The new season starts flat, with risk limits reset and the desk on Manual Review.</p>
+      <label class="form-row">Season name <input id="season-input-name" maxlength="80" required></label>
+      <label class="form-row">Starting balance (USD) <input id="season-input-balance" type="number" min="100" max="10000000" step="0.01" required></label>
+      <label class="form-row">Note (optional) <textarea id="season-input-note" maxlength="500" rows="3"></textarea></label>
+      <p id="season-error" class="meta rose-text" role="alert"></p>
+      <div class="actions"><button id="season-confirm" class="button danger" type="submit">Archive and Start Season</button></div>
     </form>
   </dialog>
   <dialog id="trade-review" aria-labelledby="review-title">

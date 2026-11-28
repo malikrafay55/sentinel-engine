@@ -57,15 +57,43 @@ def has_active_desk(db):
     return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='position_partials'").fetchone())
 
 
-def account_state(db, starting, *, partials=None):
+def has_seasons(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='paper_seasons'").fetchone())
+
+
+def active_season(db):
+    """The active season as a dict, or None on databases from before seasons existed."""
+    if not has_seasons(db):
+        return None
+    cursor = db.execute("SELECT * FROM paper_seasons WHERE ended_ts_ms IS NULL")
+    row = cursor.fetchone()
+    return dict(zip([column[0] for column in cursor.description], row)) if row else None
+
+
+def opening(db):
+    """(starting balance, season id) for the account the desk is trading now, or (None, None)."""
+    season = active_season(db)
+    if season is not None:
+        return season["starting_balance_usd"], season["id"]
+    row = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
+    return (row[0], None) if row else (None, None)
+
+
+def desk_account(db):
+    starting, season = opening(db)
+    return account_state(db, starting, season_id=season) if starting is not None else None
+
+
+def account_state(db, starting, *, partials=None, season_id=None):
     if partials is None:
         partials = has_active_desk(db)
     open_realized = "COALESCE(SUM(realized_partial_pnl_usd) FILTER (WHERE status='OPEN'), 0.0)" if partials else "0.0"
+    scope = "" if season_id is None else " WHERE season_id=?"
     realized, partial_net, unrealized, opened = db.execute(f"""
         SELECT COALESCE(SUM(net_pnl_usd) FILTER (WHERE status='CLOSED'), 0.0), {open_realized},
                COALESCE(SUM(unrealized_pnl_usd) FILTER (WHERE status='OPEN'), 0.0),
-               COUNT(*) FILTER (WHERE status='OPEN') FROM paper_positions
-    """).fetchone()
+               COUNT(*) FILTER (WHERE status='OPEN') FROM paper_positions{scope}
+    """, () if season_id is None else (season_id,)).fetchone()
     balance = math.fsum((starting, realized, partial_net))
     return Account(balance, math.fsum((balance, unrealized)), opened)
 
@@ -98,11 +126,15 @@ def period_starts(now):
 
 
 def baseline_equity(db, boundary):
-    row = db.execute("""
-        SELECT equity_usd FROM paper_equity_ledger WHERE ts_ms<=? ORDER BY ts_ms DESC,id DESC LIMIT 1
-    """, (boundary,)).fetchone() or db.execute("""
-        SELECT equity_usd FROM paper_equity_ledger WHERE ts_ms>? ORDER BY ts_ms,id LIMIT 1
-    """, (boundary,)).fetchone()
+    # A new season's loss limits measure from its own ledger, never the previous account.
+    season = opening(db)[1]
+    scope = "" if season is None else " AND season_id=?"
+    params = () if season is None else (season,)
+    row = db.execute(f"""
+        SELECT equity_usd FROM paper_equity_ledger WHERE ts_ms<=?{scope} ORDER BY ts_ms DESC,id DESC LIMIT 1
+    """, (boundary, *params)).fetchone() or db.execute(f"""
+        SELECT equity_usd FROM paper_equity_ledger WHERE ts_ms>?{scope} ORDER BY ts_ms,id LIMIT 1
+    """, (boundary, *params)).fetchone()
     return row[0] if row and row[0] > 0 else None
 
 
@@ -215,7 +247,8 @@ class Paper:
         self.store = store
         self.db = store.db
         self.config = config
-        self.starting = float(config["starting_balance_usd"])
+        self.configured_starting = float(config["starting_balance_usd"])
+        self.has_seasons = has_seasons(self.db)
         self.has_partials = has_active_desk(self.db)
         self.marks = {}
         self.live_perp_quotes = {}
@@ -228,19 +261,41 @@ class Paper:
             "SELECT 1 FROM sqlite_schema WHERE name='funding_schedule'").fetchone() else {}
         store.check_disk(now)
         with transaction(self.db):
-            init = self.db.execute("""
+            season = active_season(self.db)
+            if season is None and self.has_seasons:
+                raise ValueError("no active paper season")
+            init = self.db.execute(f"""
                 SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'
-            """).fetchone()
+                {"AND season_id=?" if season else ""}
+            """, (season["id"],) if season else ()).fetchone()
             if init is None:
+                if season is not None and season["season_number"] == 1:
+                    # A brand-new account: Season 1 takes the configured balance and start time.
+                    self.db.execute("UPDATE paper_seasons SET starting_balance_usd=?,started_ts_ms=? WHERE id=?",
+                                    (self.configured_starting, now, season["id"]))
                 self.db.execute("""
-                    INSERT INTO paper_risk_state (singleton,peak_equity_usd) VALUES (1,?)
+                    INSERT OR IGNORE INTO paper_risk_state (singleton,peak_equity_usd) VALUES (1,?)
                 """, (self.starting,))
                 self.ledger(now, "INIT")
-            elif init[0] != self.starting:
+            elif init[0] != self.configured_starting and (season is None or season["season_number"] == 1):
+                # Later seasons set their own balance from the desk; Season 1 still matches the config.
                 raise ValueError("configured starting balance differs from the existing paper account")
 
+    @property
+    def season_id(self):
+        return opening(self.db)[1] if self.has_seasons else None
+
+    @property
+    def starting(self):
+        if self.has_seasons:
+            return opening(self.db)[0]
+        return self.configured_starting
+
     def account(self):
-        return account_state(self.db, self.starting, partials=self.has_partials)
+        if self.has_seasons:
+            starting, season = opening(self.db)
+            return account_state(self.db, starting, partials=self.has_partials, season_id=season)
+        return account_state(self.db, self.configured_starting, partials=self.has_partials)
 
     def risk_state(self, now, equity):
         previous, halted, max_drawdown = self.db.execute("""
@@ -263,13 +318,21 @@ class Paper:
     def ledger(self, now, event, position=None, note=None, boundary=None):
         account = self.account()
         drawdown, _ = self.risk_state(now, account.equity)
-        self.db.execute("""
-            INSERT INTO paper_equity_ledger (
-                ts_ms, event_type, balance_usd, equity_usd, open_positions_count,
-                drawdown_pct, position_id, note, funding_boundary_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (now, event, account.balance, account.equity, account.count, drawdown,
-              position, note, boundary))
+        values = (now, event, account.balance, account.equity, account.count, drawdown, position, note, boundary)
+        if self.has_seasons:
+            self.db.execute("""
+                INSERT INTO paper_equity_ledger (
+                    ts_ms, event_type, balance_usd, equity_usd, open_positions_count,
+                    drawdown_pct, position_id, note, funding_boundary_ms, season_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (*values, self.season_id))
+        else:
+            self.db.execute("""
+                INSERT INTO paper_equity_ledger (
+                    ts_ms, event_type, balance_usd, equity_usd, open_positions_count,
+                    drawdown_pct, position_id, note, funding_boundary_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, values)
         return account
 
     def mark_account(self, now):
@@ -372,6 +435,8 @@ class Paper:
             """, (signal_id, strategy.name, strategy.version, quote.symbol, quote.venue,
                   quote.market_type, idea.direction, qty, price, idea.stop, idea.target, now, fee, unrealized,
                   margin_mode, leverage, margin, liq))
+            if self.has_seasons:
+                db.execute("UPDATE paper_positions SET season_id=? WHERE id=?", (self.season_id, position.lastrowid))
             if trailing_stop_pct is not None:
                 touch = quote.bid if idea.direction == "LONG" else quote.ask
                 db.execute("UPDATE paper_positions SET trailing_stop_pct=?,peak_favorable_price=? WHERE id=?",

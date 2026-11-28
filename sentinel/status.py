@@ -4,7 +4,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from .paper import account_state, has_active_desk, records
+from .paper import account_state, has_active_desk, opening, records
 
 
 def read_db(path, query):
@@ -37,7 +37,7 @@ def read_db(path, query):
 
 
 def snapshot(db, signal_limit=10):
-    initial = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
+    starting, season = opening(db)
     risk = records(db, "SELECT * FROM paper_risk_state WHERE singleton=1")
     positions = [dict(row) for row in records(db, """
         SELECT id,strategy_name,strategy_version,symbol,market_type,direction,qty,entry_price,
@@ -45,11 +45,11 @@ def snapshot(db, signal_limit=10):
         FROM paper_positions WHERE status='OPEN' ORDER BY id
     """)]
     account = None
-    if initial and risk:
+    if starting is not None and risk:
         risk = dict(risk[0])
-        state = account_state(db, initial[0])
+        state = account_state(db, starting, season_id=season)
         balance, equity = state.balance, state.equity
-        account = {"starting_balance_usd": initial[0], "balance_usd": balance, "equity_usd": equity,
+        account = {"starting_balance_usd": starting, "balance_usd": balance, "equity_usd": equity,
                    **risk, "drawdown_pct": max(
                        0.0, 100 * (risk["peak_equity_usd"] - equity) / risk["peak_equity_usd"])}
         account.pop("singleton")
@@ -63,27 +63,30 @@ def snapshot(db, signal_limit=10):
     }
 
 
-def trade_stats(db, lower, upper):
-    row = db.execute("""
+def trade_stats(db, lower, upper, season_id=None):
+    scope, params = ("", ()) if season_id is None else (" AND season_id=?", (season_id,))
+    row = db.execute(f"""
         SELECT COUNT(*), COUNT(*) FILTER (WHERE net_pnl_usd>0),
                COUNT(*) FILTER (WHERE net_pnl_usd<0),
                COALESCE(SUM(net_pnl_usd) FILTER (WHERE net_pnl_usd>0),0),
                COALESCE(-SUM(net_pnl_usd) FILTER (WHERE net_pnl_usd<0),0),
                COALESCE(SUM(net_pnl_usd),0)
-        FROM paper_positions WHERE status='CLOSED' AND closed_ts_ms BETWEEN ? AND ?
-    """, (lower, upper)).fetchone()
+        FROM paper_positions WHERE status='CLOSED' AND closed_ts_ms BETWEEN ? AND ?{scope}
+    """, (lower, upper, *params)).fetchone()
     count, wins, losses, positive, negative, net = row
     if has_active_desk(db):
-        net = db.execute("""
+        net = db.execute(f"""
             SELECT (SELECT TOTAL(net_pnl_usd-realized_partial_pnl_usd) FROM paper_positions
-                    WHERE status='CLOSED' AND closed_ts_ms BETWEEN ? AND ?)
-                 + (SELECT TOTAL(net_pnl_usd) FROM position_partials WHERE ts_ms BETWEEN ? AND ?)
-        """, (lower, upper, lower, upper)).fetchone()[0]
+                    WHERE status='CLOSED' AND closed_ts_ms BETWEEN ? AND ?{scope})
+                 + (SELECT TOTAL(x.net_pnl_usd) FROM position_partials x JOIN paper_positions p ON p.id=x.position_id
+                    WHERE x.ts_ms BETWEEN ? AND ?{scope.replace("season_id", "p.season_id")})
+        """, (lower, upper, *params, lower, upper, *params)).fetchone()[0]
     return {"trades": count, "wins": wins, "losses": losses, "win_rate_pct": 100 * wins / count if count else 0.0,
             "profit_factor": positive / negative if negative else None,
             "has_winners": positive > 0, "net_pnl_usd": net}
 
 
 def scorecard(db, slot):
-    return {"last_24h": trade_stats(db, slot - 86_400_000 + 1, slot),
-            "cumulative": trade_stats(db, 0, slot), **snapshot(db, signal_limit=0)}
+    season = opening(db)[1]
+    return {"last_24h": trade_stats(db, slot - 86_400_000 + 1, slot, season),
+            "cumulative": trade_stats(db, 0, slot, season), **snapshot(db, signal_limit=0)}
