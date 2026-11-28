@@ -126,7 +126,10 @@ def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage
     liquidate = opposite * (1 - sign * slip)
     entry_loss = sign * (entry - liquidate) + fee * (entry + liquidate)
     unit_reserve = entry / leverage + fee * entry + config["max_portfolio_notional_x"] * entry_loss
-    desired = (target_margin_usd * leverage / entry if target_margin_usd is not None else risk_budget / risk_unit)
+    # The risk limit always binds; a requested margin can only make the order smaller.
+    desired = risk_budget / risk_unit
+    if target_margin_usd is not None:
+        desired = min(desired, target_margin_usd * leverage / entry)
     qty = min(desired, max_position / entry, headroom / unit_reserve,
               quote.ask_size if sign == 1 else quote.bid_size)
     if not math.isfinite(qty) or qty <= 0:

@@ -50,3 +50,29 @@ def test_close_request_waits_for_a_live_book_instead_of_the_mover_price(store):
     radar.execution_tick(later + 3)
     status, reason, exit_price = store.db.execute("SELECT status,exit_reason,exit_price FROM paper_positions").fetchone()
     assert (status, reason) == ("CLOSED", "SIGNAL_EXIT") and exit_price > 99
+
+
+def test_margin_sizing_cannot_exceed_the_risk_limit():
+    from sentinel.paper import PAPER_LIMIT_DEFAULTS, size_trade
+    from sentinel.strategies.base import Idea
+    limits = {**PAPER_LIMIT_DEFAULTS, **CONFIG["paper"]}
+    q = quote("BTCUSDT", NOW)
+    idea = Idea("LONG", 100, 90, 130, 0, "")
+    by_risk, _ = size_trade(q, idea, 10_000, limits, 0, risk_pct=1.0)
+    wide, _ = size_trade(q, idea, 10_000, limits, 0, risk_pct=1.0, target_margin_usd=5000)
+    small, _ = size_trade(q, idea, 10_000, limits, 0, risk_pct=1.0, target_margin_usd=50)
+    assert wide[0] == by_risk[0]
+    assert small[0] == 50 / small[1] and small[0] < by_risk[0]
+
+
+def test_approved_margin_order_risks_at_most_the_configured_percent(store):
+    radar = runtime(store, NOW)
+    ident = emit(store.db, NOW, mover(SYMBOL, NOW), "LONG", "MOVER")[0]
+    control(store.db, NOW, "approve", ident, {"margin_usd": 5000})
+    radar.runtime.quotes[SYMBOL, "perp"] = replace(quote(SYMBOL, NOW+1), source_ts_ms=NOW+1)
+    radar.execution_tick(NOW+2)
+    qty, entry, stop = store.db.execute("SELECT qty,entry_price,stop_loss FROM paper_positions").fetchone()
+    fee, slip = CONFIG["paper"]["taker_fee_bps"]["perp"] / 1e4, CONFIG["paper"]["slippage_bps"] / 1e4
+    stop_fill = stop * (1 - slip)
+    loss = qty * ((entry - stop_fill) + fee * (entry + stop_fill))
+    assert loss <= 100 + 1e-6
