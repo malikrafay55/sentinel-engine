@@ -253,3 +253,10 @@ def test_snapshot_reports_exposure(store, regime):
     assert exposure["open_crypto_longs"] == 2 and exposure["open_crypto_shorts"] == 0
     assert exposure["short_notional_usd"] == 0
     assert exposure["net_notional_usd"] == exposure["gross_notional_usd"] == exposure["long_notional_usd"] > 0
+
+
+def test_replay_paper_ignores_the_desk_direction_cap(store, regime):
+    from sentinel.backtest import ReplayPaper
+    open_two_longs(store, regime)
+    replay = ReplayPaper(store, CONFIG["paper"], NOW)
+    assert replay.allocation(quote("SOLUSDT", NOW), Idea("LONG", 100, 95, 110, .5, "f"), NOW)[1] is None

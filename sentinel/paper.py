@@ -207,6 +207,10 @@ def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage
 
 
 class Paper:
+    # Desk-only guards (the same-direction crypto cap) stay out of historical replays, whose
+    # databases carry the same migrated runtime_settings table but must reproduce frozen results.
+    DESK_GUARDS = True
+
     def __init__(self, store, config, now):
         self.store = store
         self.db = store.db
@@ -304,7 +308,8 @@ class Paper:
         """, (quote.symbol,)).fetchone()
         if existing:
             return None, "SYMBOL_ALREADY_OPEN"
-        cap = desk_setting(self.db, "max_same_direction_crypto") if quote.market_type in {"spot", "perp"} else None
+        cap = (desk_setting(self.db, "max_same_direction_crypto")
+               if self.DESK_GUARDS and quote.market_type in {"spot", "perp"} else None)
         if cap is not None and same_direction_crypto(self.db, idea.direction) >= cap:
             return None, "MAX_SAME_DIRECTION_CRYPTO"
         return size_trade(quote, idea, account.equity, self.config, self.reserved_margin(),
