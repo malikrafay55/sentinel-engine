@@ -210,6 +210,7 @@ function acceptSnapshot(data, nextTag) {
   for (const id of queuedClose) if (!openIds.has(id)) queuedClose.delete(id);
   for (const position of open) if (Object.hasOwn(position, "close_requested")) queuedClose.delete(position.id);
   detectProposals(list(data.proposals));
+  detectAlerts(list(data.price_alerts));
   reportProposalOutcomes(list(data.proposals));
   renderGlobal();
   renderView();
@@ -1697,10 +1698,120 @@ function updateReleaseCountdowns() {
   }
 }
 
-function marketTrade(symbol, market) {
+function marketTrade(symbol, market, livePrice) {
   const button = action("Trade", () => openManualTicket(symbol,market), "button market-trade");
   button.setAttribute("aria-label","Trade " + symbol + " " + (market === "equity_sim" ? "stock" : market));
-  return button;
+  const bell = action("", () => openAlertDialog(symbol, market, livePrice), "icon-button alert-bell");
+  bell.setAttribute("aria-label", "Set price alert for " + symbol);
+  bell.title = "Set price alert";
+  const icon = svgNode("svg", {viewBox:"0 0 16 16", width:14, height:14, "aria-hidden":"true"});
+  icon.append(svgNode("path", {d:"M8 2a4 4 0 0 0-4 4v2.6L2.8 11h10.4L12 8.6V6a4 4 0 0 0-4-4Zm-1.6 10.5a1.6 1.6 0 0 0 3.2 0",
+    fill:"none", stroke:"currentColor", "stroke-width":1.3, "stroke-linejoin":"round"}));
+  bell.append(icon);
+  const group = el("span", "row-actions");
+  group.append(bell, button);
+  return group;
+}
+
+// Phase 14E: price alerts, weekly review and Telegram commands.
+let alertDraft = null;
+let seenAlerts;
+
+function openAlertDialog(symbol, market, livePrice) {
+  alertDraft = {symbol, market, condition:"ABOVE"};
+  text("alert-dialog-title", "Set Price Alert: " + symbol);
+  text("alert-dialog-meta", market === "equity_sim" ? "Stock / ETF (delayed)" : market === "perp" ? "Perpetual" : "Spot");
+  text("alert-live", Number.isFinite(livePrice) ? "Last price " + price(livePrice) : "No recent price");
+  $("alert-price").value = Number.isFinite(livePrice) ? Number(livePrice.toPrecision(6)) : "";
+  $("alert-note").value = "";
+  text("alert-error", "");
+  selected("[data-alert-condition]", "alertCondition", "ABOVE");
+  $("alert-dialog").showModal();
+  $("alert-price").focus();
+}
+
+async function submitAlert(event) {
+  event.preventDefault();
+  const target = $("alert-price").valueAsNumber;
+  if (!alertDraft || !(target > 0)) return text("alert-error", "Enter a target price above zero.");
+  $("alert-save").disabled = true;
+  try {
+    await post("/api/alerts", {symbol:alertDraft.symbol, market_type:alertDraft.market, condition:alertDraft.condition,
+      target_price:target, note:$("alert-note").value});
+    $("alert-dialog").close();
+    notify("Alert set: " + alertDraft.symbol + " " + (alertDraft.condition === "ABOVE" ? "above " : "below ") + price(target));
+    await refresh();
+  } catch (error) {
+    text("alert-error", error.message);
+  } finally {
+    $("alert-save").disabled = false;
+  }
+}
+
+async function cancelPriceAlert(id) {
+  try {
+    await post("/api/alerts/" + id + "/cancel", {});
+    notify("Alert cancelled");
+    await refresh();
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function conditionText(row) {
+  return row.condition === "ABOVE" ? "Rises above" : "Falls below";
+}
+
+function renderAlerts() {
+  const rows = list(snapshot.price_alerts);
+  const active = rows.filter(row => row.status === "ACTIVE");
+  text("alerts-count", active.length + " active");
+  table("alerts-body", active, row => [[row.symbol, "mono"], conditionText(row), [price(row.target_price), "num"],
+    row.note || "—", action("Cancel", () => cancelPriceAlert(row.id), "button")], 5, "No active alerts. Use the bell on a market row.");
+  table("alerts-history", rows.filter(row => row.status !== "ACTIVE"), row => [[row.symbol, "mono"], conditionText(row),
+    [price(row.target_price), "num"], row.status === "TRIGGERED" ? "Hit at " + price(row.triggered_price) : "Cancelled",
+    [stamp(row.triggered_ts_ms ?? row.cancelled_ts_ms), "mono"]], 5, "Nothing yet");
+}
+
+function detectAlerts(rows) {
+  const fired = rows.filter(row => row.status === "TRIGGERED");
+  if (!seenAlerts) {
+    seenAlerts = new Set(fired.map(row => row.id));
+    return;
+  }
+  const fresh = fired.filter(row => !seenAlerts.has(row.id));
+  fresh.forEach(row => seenAlerts.add(row.id));
+  if (!fresh.length) return;
+  const first = fresh[0];
+  notify("Price alert: " + first.symbol + " " + lower(conditionText(first)) + " " + price(first.target_price)
+    + " (hit " + price(first.triggered_price) + ")" + (fresh.length > 1 ? ", plus " + (fresh.length - 1) + " more" : ""));
+  if (preferences.chime) chime().catch(() => {});
+  if (preferences.notification && "Notification" in window && Notification.permission === "granted") {
+    try {
+      for (const row of fresh) new Notification("Price alert: " + row.symbol, {body:conditionText(row) + " " + price(row.target_price)});
+    } catch { /* The browser may disable notifications for the current window. */ }
+  }
+}
+
+async function toggleTelegramCommands() {
+  const box = $("telegram-commands");
+  const enable = box.checked;
+  if (enable && !await confirmAction("Enable Telegram commands?", "Your Telegram chat will be able to read desk status "
+    + "and pause new entries. It can never approve trades, place orders or turn on AUTO.", "Enable")) {
+    box.checked = false;
+    return;
+  }
+  box.disabled = true;
+  try {
+    await post("/api/settings/mode", {telegram_commands_enabled: enable});
+    notify(enable ? "Telegram commands on. The engine picks this up within 15 seconds." : "Telegram commands off.");
+    await refresh();
+  } catch (error) {
+    box.checked = !enable;
+    notify(error.message, true);
+  } finally {
+    box.disabled = false;
+  }
 }
 
 function renderMarkets() {
@@ -1733,7 +1844,7 @@ function renderMarkets() {
   table("equity-body",equities,row=>[[row.symbol,"mono"],row.market_state,[price(row.price),"num"],
     [percent(row.gap_pct,true),"num " + (Math.abs(row.gap_pct)>=5 ? "amber-text" : tone(row.gap_pct))],
     [percent(row.day_change_pct,true),"num "+tone(row.day_change_pct)],freshness(row.source_ts_ms, row.is_delayed === 1),
-    marketTrade(row.symbol,"equity_sim")
+    marketTrade(row.symbol,"equity_sim",row.price)
   ],7,"No matching equity quotes");
   const sort = $("mover-sort").value;
   const movers = list(snapshot.crypto_movers).filter(matchesMarket).sort((a,b) => sort === "quote_volume" ? b.quote_volume-a.quote_volume
@@ -1741,13 +1852,15 @@ function renderMarkets() {
   const compact = new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",notation:"compact",maximumFractionDigits:2});
   table("mover-body",movers,row=>[[row.symbol,"mono"],[price(row.price),"num"],
     [percent(row.day_change_pct,true),"num "+tone(row.day_change_pct)],
-    [Number.isFinite(row.quote_volume) ? compact.format(row.quote_volume) : "—","num"],marketTrade(row.symbol,"perp")],5,"No active movers above the scan threshold");
+    [Number.isFinite(row.quote_volume) ? compact.format(row.quote_volume) : "—","num"],marketTrade(row.symbol,"perp",row.price)],5,"No active movers above the scan threshold");
   const crypto = list(snapshot.market_tape?.crypto).filter(matchesMarket);
   text("bbo-legend", "Stale after " + preferences.stale + "s");
   const bps = value => Number.isFinite(value) ? number(value,2,true) + " bps" : "—";
   table("bbo-body",crypto,row=>[[row.symbol,"mono"],row.market_type?.toUpperCase(),[price(row.bid),"num"],[price(row.ask),"num"],
     [bps(row.spread_bps),"num"],[bps(Number.isFinite(row.funding_rate) ? row.funding_rate*10000 : null),"num "+tone(row.funding_rate)],
-    freshness(row.received_ts_ms,row.is_delayed===1,true),marketTrade(row.symbol,row.market_type)],8,"No core crypto quotes");
+    freshness(row.received_ts_ms,row.is_delayed===1,true),
+    marketTrade(row.symbol,row.market_type,Number.isFinite(row.bid) && Number.isFinite(row.ask) ? (row.bid+row.ask)/2 : null)],8,"No core crypto quotes");
+  renderAlerts();
   table("macro-body",list(snapshot.market_tape?.macro).filter(matchesMarket),row=>[[row.symbol,"mono"],row.asset_class,
     [price(row.price),"num"],[percent(row.change_pct,true),"num "+tone(row.change_pct)],
     freshness(row.source_ts_ms,row.is_delayed===1)],5,"No macro quotes");
@@ -2568,6 +2681,10 @@ $("configure-indicators").addEventListener("click",()=>{
 function renderSettings() {
   renderSeasons();
   renderIntegrations();
+  const commands = snapshot?.settings?.telegram_commands_enabled;
+  $("telegram-commands").hidden = commands === undefined;
+  if (document.activeElement !== $("telegram-commands")) $("telegram-commands").checked = Boolean(commands);
+  $("telegram-commands").disabled = commands === undefined;
   renderIndicators();
   const state = currentSettings();
   $("engine-fields").disabled = !state || engineBusy;
@@ -2770,7 +2887,7 @@ document.addEventListener("keydown",event=>{
     return;
   }
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || $("confirm-dialog").open || $("order-ticket").open
-      || $("trade-review").open || $("season-dialog").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
+      || $("trade-review").open || $("season-dialog").open || $("alert-dialog").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
   if (/^[1-5]$/.test(event.key)) {
     event.preventDefault();
     showView(viewNames[Number(event.key)-1]);
@@ -2997,6 +3114,13 @@ $("whatif-score").addEventListener("input",()=>{ if ($("whatif-score").validity.
 $("whatif-form").addEventListener("submit",runWhatIf);
 $("whatif-apply").addEventListener("click",applyWhatIf);
 $("season-new").addEventListener("click",openSeasonDialog);
+$("alert-form").addEventListener("submit",submitAlert);
+$("alert-cancel").addEventListener("click",()=>$("alert-dialog").close());
+for (const button of nodes("[data-alert-condition]")) button.addEventListener("click",()=>{
+  if (alertDraft) alertDraft.condition = button.dataset.alertCondition;
+  selected("[data-alert-condition]", "alertCondition", button.dataset.alertCondition);
+});
+$("telegram-commands").addEventListener("change",toggleTelegramCommands);
 $("season-cancel").addEventListener("click",()=>$("season-dialog").close());
 $("season-form").addEventListener("submit",submitSeason);
 for (const button of nodes("[data-chart-interval]")) button.addEventListener("click",()=>{

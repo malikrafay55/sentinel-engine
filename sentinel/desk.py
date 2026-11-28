@@ -111,7 +111,7 @@ def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_posit
     allowed = {
         "mode": {"execution_mode", "auto_min_score", "auto_allow_gap_chase", "auto_max_daily_trades",
                  "margin_mode", "default_leverage", "daily_loss_limit_pct", "weekly_loss_limit_pct",
-                 "max_same_direction_crypto"},
+                 "max_same_direction_crypto", "telegram_commands_enabled"},
         "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode"}, "reject": {"note"}, "close": {"close_pct", "note"},
         "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note"},
     }
@@ -138,6 +138,8 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
             if key in payload and (type(payload[key]) not in (int, float) or not math.isfinite(payload[key])
                                    or not 0 <= payload[key] <= maximum):
                 raise ValueError(f"{key} must be a number from 0 to {maximum}")
+        if "telegram_commands_enabled" in payload and type(payload["telegram_commands_enabled"]) is not bool:
+            raise ValueError("telegram_commands_enabled must be true or false")
         if "max_same_direction_crypto" in payload and (
                 type(payload["max_same_direction_crypto"]) is not int or not 1 <= payload["max_same_direction_crypto"] <= 3):
             raise ValueError("max_same_direction_crypto must be an integer from 1 to 3")
@@ -606,3 +608,67 @@ def start_new_season(db, now, payload):
               starting_balance_usd=float(balance), previous_execution_mode=before, note=message,
               archived_net_pnl_usd=archived["net_pnl_usd"], archived_trades=archived["trades_closed"])
     return {"archived_season": archived, "active_season": active}
+
+
+ALERT_SYMBOL = re.compile(r"[A-Z0-9^.=_-]{1,20}")
+MAX_ACTIVE_ALERTS = 50
+
+
+def create_alert(db, now, payload):
+    if type(payload) is not dict or set(payload) - {"symbol", "market_type", "condition", "target_price", "note"}:
+        raise ValueError("JSON object may only contain symbol, market_type, condition, target_price and note")
+    symbol = payload.get("symbol")
+    if not isinstance(symbol, str) or not ALERT_SYMBOL.fullmatch(symbol):
+        raise ValueError("symbol must be 1 to 20 characters of A-Z, 0-9 or ^.=_-")
+    market = payload.get("market_type")
+    if market not in {"spot", "perp", "equity_sim"}:
+        raise ValueError("market_type must be spot, perp or equity_sim")
+    condition = payload.get("condition")
+    if condition not in {"ABOVE", "BELOW"}:
+        raise ValueError("condition must be ABOVE or BELOW")
+    target = payload.get("target_price")
+    if type(target) not in (int, float) or not math.isfinite(target) or not 0 < target <= 1e12:
+        raise ValueError("target_price must be a positive number")
+    text = payload.get("note", "")
+    if not isinstance(text, str) or len(text) > 200 or "\x00" in text:
+        raise ValueError("note must be text up to 200 characters")
+    with transaction(db):
+        if db.execute("SELECT count(*) FROM price_alerts WHERE status='ACTIVE'").fetchone()[0] >= MAX_ACTIVE_ALERTS:
+            raise Conflict(f"You already have {MAX_ACTIVE_ALERTS} active alerts. Cancel one first.")
+        ident = db.execute("""
+            INSERT INTO price_alerts(symbol,market_type,condition,target_price,note,created_ts_ms)
+            VALUES (?,?,?,?,?,?)
+        """, (symbol, market, condition, float(target), text, now)).lastrowid
+        audit(db, now, "USER", "PRICE_ALERT_CREATED", "price_alert", ident, f"{symbol} {condition.lower()} {target:g}",
+              symbol=symbol, market_type=market, condition=condition, target_price=float(target), note=text)
+        return alert_view(db, ident)
+
+
+def cancel_alert(db, now, ident):
+    with transaction(db):
+        row = db.execute("SELECT status FROM price_alerts WHERE id=?", (ident,)).fetchone()
+        if row is None:
+            raise KeyError("Unknown price alert.")
+        if row[0] != "ACTIVE":
+            raise Conflict("Only active alerts can be cancelled.")
+        db.execute("UPDATE price_alerts SET status='CANCELLED',cancelled_ts_ms=? WHERE id=?", (now, ident))
+        audit(db, now, "USER", "PRICE_ALERT_CANCELLED", "price_alert", ident, "Price alert cancelled")
+        return alert_view(db, ident)
+
+
+def alert_view(db, ident):
+    cursor = db.execute("SELECT * FROM price_alerts WHERE id=?", (ident,))
+    return dict(zip([column[0] for column in cursor.description], cursor.fetchone()))
+
+
+def alert_rows(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='price_alerts'").fetchone():
+        return None
+    cursor = db.execute("""
+        SELECT * FROM (SELECT * FROM price_alerts WHERE status='ACTIVE' ORDER BY created_ts_ms DESC,id DESC)
+        UNION ALL
+        SELECT * FROM (SELECT * FROM price_alerts WHERE status<>'ACTIVE'
+                       ORDER BY COALESCE(triggered_ts_ms,cancelled_ts_ms) DESC,id DESC LIMIT 25)
+    """)
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor]

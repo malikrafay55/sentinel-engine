@@ -139,7 +139,14 @@
           <div class="card-head"><h2>Best Crypto Buy and Sell Prices</h2><span id="bbo-legend" class="meta">—</span></div>
           <div class="table-scroll"><table aria-label="Core crypto order book"><thead><tr><th>Symbol</th><th>Market</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">Spread</th><th class="num">Funding</th><th>Freshness</th><th><span class="sr-only">Trade</span></th></tr></thead><tbody id="bbo-body"></tbody></table></div>
         </article>
-        <article class="card s5">
+        <article class="card s5" id="price-alerts-card">
+          <div class="card-head"><h2>Price Alerts</h2><span id="alerts-count" class="meta">—</span></div>
+          <div class="table-scroll"><table aria-label="Active price alerts"><thead><tr><th>Symbol</th><th>Condition</th><th class="num">Target</th><th>Note</th><th><span class="sr-only">Cancel</span></th></tr></thead><tbody id="alerts-body"></tbody></table></div>
+          <h3 class="subhead">Recently triggered or cancelled</h3>
+          <div class="table-scroll"><table aria-label="Recent price alerts"><thead><tr><th>Symbol</th><th>Condition</th><th class="num">Target</th><th>Result</th><th>Time</th></tr></thead><tbody id="alerts-history"></tbody></table></div>
+          <p class="meta">Alerts are checked every 10 seconds while the engine runs, and sent to Telegram when it is set up.</p>
+        </article>
+        <article class="card s12">
           <div class="card-head"><h2>Market Indicators &amp; Commodities</h2><span class="badge amber">DELAYED CONTEXT</span></div>
           <div class="table-scroll"><table aria-label="Macro and commodities"><thead><tr><th>Symbol</th><th>Class</th><th class="num">Price</th><th class="num">Chg %</th><th>Freshness</th></tr></thead><tbody id="macro-body"></tbody></table></div>
         </article>
@@ -152,7 +159,7 @@
     </section>
 
     <section id="view-journal" class="workspace" role="tabpanel" aria-labelledby="tab-journal" hidden>
-      <div class="page-head"><h1>Journal</h1></div>
+      <div class="page-head"><h1>Journal</h1><a id="weekly-review" class="button" href="/api/export/weekly-review?days=7" download>Weekly Review (.md)</a></div>
       <div class="bento">
         <article class="card s6">
           <div class="card-head"><h2>Execution Quality</h2></div>
@@ -268,6 +275,7 @@
             <button type="button" data-integration-filter="muted">Muted Movers</button>
           </div>
           <div id="integration-list" class="settings-list"></div>
+          <label class="toggle-row telegram-commands"><input id="telegram-commands" class="switch" type="checkbox" disabled><span>Enable Safe Telegram Commands (/status, /open, /pending, /pause)<small class="meta">Lets your Telegram chat read the desk and pause new entries. Trade approvals, orders and AUTO stay on this dashboard only. Needs the Telegram integration with a numeric chat ID.</small></span></label>
         </article>
         <article class="card s12" id="indicator-settings">
           <div class="card-head"><h2>Signal Indicators &amp; Rules</h2><button id="indicator-reset" class="button" type="button">Reset to Defaults</button></div>
@@ -289,7 +297,7 @@
         <article class="card s6">
           <div class="card-head"><h2>Data Export &amp; Stream</h2></div>
           <p class="meta">CSV files contain the rows available in the current snapshot.</p>
-          <div class="actions exports"><button class="button" data-export="closed">Closed trades CSV</button><button class="button" data-export="proposals">Proposal history CSV</button><button class="button" data-export="audit">Audit log CSV</button></div>
+          <div class="actions exports"><button class="button" data-export="closed">Closed trades CSV</button><button class="button" data-export="proposals">Proposal history CSV</button><button class="button" data-export="audit">Audit log CSV</button><a class="button" href="/api/export/weekly-review?days=7" download>Weekly Review (.md)</a></div>
           <dl class="facts"><div><dt>SSE connection</dt><dd id="diag-stream">—</dd></div><div><dt>Last data snapshot</dt><dd id="diag-time" class="mono">—</dd></div><div><dt>Last live push</dt><dd id="diag-push" class="mono">—</dd></div><div><dt>Last live heartbeat</dt><dd id="diag-heartbeat" class="mono">—</dd></div><div><dt>Reconnects</dt><dd id="diag-reconnects">0</dd></div><div><dt>Last radar scan</dt><dd id="diag-scan" class="mono">—</dd></div><div><dt>Current ETag</dt><dd id="diag-etag" class="mono">—</dd></div></dl>
           <button class="button" id="force-sync" type="button">Force Revalidate</button>
         </article>
@@ -503,6 +511,17 @@
       <label id="integration-clear-row" class="toggle-row" hidden><input type="checkbox" class="switch" id="integration-clear">Clear saved credentials or endpoint</label>
       <p id="integration-error" class="meta rose-text" role="status" hidden></p>
       <div class="actions margin-footer"><button id="integration-cancel" class="button" type="button">Cancel</button><button id="integration-save" class="button primary" type="submit">Save Integration</button></div>
+    </form>
+  </dialog>
+  <dialog id="alert-dialog" aria-labelledby="alert-dialog-title">
+    <form id="alert-form">
+      <div class="card-head"><div><div class="meta" id="alert-dialog-meta">Price alert</div><h2 id="alert-dialog-title">Set Price Alert</h2></div><button id="alert-cancel" class="button" type="button" aria-label="Close price alert">×</button></div>
+      <p id="alert-live" class="meta"></p>
+      <div class="segment" role="group" aria-label="Alert condition"><button type="button" data-alert-condition="ABOVE" aria-pressed="true">Rises above</button><button type="button" data-alert-condition="BELOW" aria-pressed="false">Falls below</button></div>
+      <label class="form-row">Target price <input id="alert-price" type="number" min="0.000000000001" step="any" required></label>
+      <label class="form-row">Note (optional) <input id="alert-note" maxlength="200"></label>
+      <p id="alert-error" class="meta rose-text" role="alert"></p>
+      <div class="actions"><button id="alert-save" class="button primary" type="submit">Set Alert</button></div>
     </form>
   </dialog>
   <dialog id="season-dialog" aria-labelledby="season-dialog-title">
