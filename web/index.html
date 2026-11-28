@@ -294,6 +294,14 @@
           <button id="manual-fetch" class="button" type="button">Fetch Price</button>
         </div>
       </section>
+      <section id="ticket-chart-wrap" class="chart-wrap" aria-label="Price chart">
+        <div class="chart-head">
+          <div class="segment" role="group" aria-label="Chart interval"><button type="button" data-chart-scope="ticket" data-chart-interval="15m" aria-pressed="true">15m</button><button type="button" data-chart-scope="ticket" data-chart-interval="1h" aria-pressed="false">1H</button></div>
+          <span id="ticket-trend" class="trend-label"></span>
+        </div>
+        <p id="ticket-crowd" class="crowd-line" hidden></p>
+        <div id="ticket-chart" class="candle-chart"></div>
+      </section>
       <div id="ticket-ladder" class="price-ladder well"></div>
       <p id="ticket-live" class="meta ticket-live"></p>
       <div id="ticket-story"></div>
@@ -353,6 +361,14 @@
       <button id="manage-close" class="button" type="button" aria-label="Close position drawer">×</button>
     </div>
     <div class="drawer-body">
+      <section id="manage-chart-wrap" class="chart-wrap" aria-label="Price chart">
+        <div class="chart-head">
+          <div class="segment" role="group" aria-label="Chart interval"><button type="button" data-chart-scope="manage" data-chart-interval="15m" aria-pressed="true">15m</button><button type="button" data-chart-scope="manage" data-chart-interval="1h" aria-pressed="false">1H</button></div>
+          <span id="manage-trend" class="trend-label"></span>
+        </div>
+        <p id="manage-crowd" class="crowd-line" hidden></p>
+        <div id="manage-chart" class="candle-chart"></div>
+      </section>
       <dl class="facts well active-fields">
         <div><dt>Executable Price</dt><dd id="manage-price" class="mono">—</dd></div>
         <div><dt>Unrealized P&amp;L</dt><dd id="manage-pnl" class="mono">—</dd></div>

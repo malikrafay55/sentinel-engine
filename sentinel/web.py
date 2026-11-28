@@ -10,6 +10,7 @@ from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from . import charts
 from .calendar import calendar_status
 from .desk import (Conflict, audit, flatten_all, soft_pause, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
                    instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
@@ -397,6 +398,8 @@ class SnapshotHub:
         self.wake = asyncio.Event()
         self.closing = False
         self.readers = {}
+        self.candle_cache = charts.TTLCache(30, 100)
+        self.positioning_cache = charts.TTLCache(60, 100)
 
     async def read(self, key, query):
         task = self.readers.get(key)
@@ -555,6 +558,59 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                                      headers={"Cache-Control": "no-store"})
         return web.json_response(sample.view(), headers={"Cache-Control": "no-store"})
 
+    upstream = asyncio.Semaphore(3)
+    yahoo_urls = tuple(config.get("macro", {}).get("urls", ()))
+
+    def no_store(data, status=200):
+        return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+
+    async def candles_endpoint(request):
+        check_loopback(request)
+        try:
+            key = charts.candle_args(request.query.get("symbol"), request.query.get("market_type"),
+                                     request.query.get("interval", "15m"))
+        except ValueError as error:
+            return no_store({"error": str(error)}, 400)
+        cached = hub.candle_cache.get(key)
+        if cached is not None:
+            return no_store(cached)
+        symbol, market, interval = key
+        try:
+            local = await asyncio.to_thread(read_only, database, lambda db: charts.local_candles(
+                db, symbol, market, interval, utc_ms()))
+        except (sqlite3.Error, OSError, ValueError):
+            local = None
+        try:
+            if local:
+                view = charts.candle_view(symbol, market, interval, local, "local_db", False)
+            else:
+                async with upstream, ClientSession(trust_env=False) as session:
+                    found, source, delayed = await asyncio.wait_for(
+                        charts.remote_candles(session, symbol, market, interval, yahoo_urls), 6)
+                view = charts.candle_view(symbol, market, interval, found, source, delayed)
+            hub.candle_cache.set(key, view)
+        except charts.ERRORS as error:
+            view = {"available": False, "reason": f"Chart data unavailable ({type(error).__name__})."}
+            hub.candle_cache.set(key, view, 10)
+        return no_store(view)
+
+    async def positioning_endpoint(request):
+        check_loopback(request)
+        try:
+            symbol = charts.positioning_symbol(request.query.get("symbol"))
+        except ValueError as error:
+            return no_store({"error": str(error)}, 400)
+        cached = hub.positioning_cache.get(symbol)
+        if cached is not None:
+            return no_store(cached)
+        try:
+            async with upstream, ClientSession(trust_env=False) as session:
+                view = await asyncio.wait_for(charts.positioning(session, symbol), 5)
+        except charts.ERRORS:
+            view = {"available": False, "symbol": symbol}
+        hub.positioning_cache.set(symbol, view, 60 if view["available"] else 15)
+        return no_store(view)
+
     async def serve_static(request):
         requested = request.match_info.get("path") or "index.html"
         parts = requested.split("/")
@@ -642,6 +698,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post("/api/desk/flatten-all", action_handler("flatten"))
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
+    app.router.add_get("/api/candles", candles_endpoint, allow_head=False)
+    app.router.add_get("/api/positioning", positioning_endpoint, allow_head=False)
     app.router.add_post("/api/integrations", action_handler("add", management=True))
     for action in ("update", "delete", "test"):
         app.router.add_post(r"/api/integrations/{id:\d+}/" + action, action_handler(action, management=True))
