@@ -26,7 +26,8 @@ class Mark:
 
 
 def normalize_mark(data):
-    mark = Mark(finite(data["r"]), finite(data["p"]), epoch_ms(data["E"]))
+    mark = Mark(finite(data["r"]), finite(data["p"]), epoch_ms(data["E"]),
+                epoch_ms(data["T"]) if data.get("T") else None)
     if mark.price <= 0:
         raise ValueError("invalid mark price")
     return mark

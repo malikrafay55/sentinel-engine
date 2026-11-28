@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from .models import MAX_FUTURE_SKEW_MS
 
 LOG = logging.getLogger(__name__)
-FUNDING_INTERVAL = 8 * 3_600_000
+FUNDING_HOUR = 3_600_000
+FUNDING_INTERVAL = 8 * FUNDING_HOUR
 MAINTENANCE_MARGIN_RATE = 0.005
 MARGIN_MODES = {"CROSS", "ISOLATED"}
 STOP_LIQUIDATION_ERROR = "Stop Loss must sit safely before the Estimated Liquidation Price — lower leverage or tighten Stop Loss"
@@ -169,6 +170,8 @@ class Paper:
             WHERE a.event_type='LIQUIDATION_TRIGGERED' AND a.entity_type='position' AND p.status='OPEN'
         """)}
         self.settled_boundary = None
+        self.schedules = dict(self.db.execute("SELECT symbol,next_funding_ts_ms FROM funding_schedule")) if self.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='funding_schedule'").fetchone() else {}
         store.check_disk(now)
         with transaction(self.db):
             init = self.db.execute("""
@@ -469,6 +472,7 @@ class Paper:
                 or mark.source_ts_ms > received + MAX_FUTURE_SKEW_MS):
             return
         self.marks[symbol] = (received, mark)
+        self.remember_schedule(symbol, mark, received)
         max_age = self.config["max_quote_age_ms"]
         if received - mark.source_ts_ms > max_age:
             return
@@ -497,17 +501,60 @@ class Paper:
                     and quote_is_fresh(quote, received, max_age)):
                 return self.on_quote(quote, atomic=False, liquidation_at=received)
 
+    def remember_schedule(self, symbol, mark, received):
+        scheduled = mark.next_funding_ts_ms
+        if scheduled is None or self.schedules.get(symbol) == scheduled or "funding_schedule" not in self.tables():
+            return
+        with transaction(self.db):
+            self.db.execute("""
+                INSERT INTO funding_schedule VALUES (?,?,?) ON CONFLICT(symbol) DO UPDATE
+                    SET next_funding_ts_ms=excluded.next_funding_ts_ms, observed_ts_ms=excluded.observed_ts_ms
+            """, (symbol, scheduled, received))
+        self.schedules[symbol] = scheduled
+
+    def tables(self):
+        return {row[0] for row in self.db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+
+    def audit_missed_funding(self, now, position_id, symbol, boundary, reason):
+        exists = self.db.execute("""
+            SELECT 1 FROM audit_log WHERE event_type='FUNDING_MISSED' AND entity_type='position' AND entity_id=?
+                AND json_extract(details_json,'$.funding_boundary_ms')=?
+        """, (position_id, boundary)).fetchone()
+        if exists:
+            return
+        LOG.warning("funding missed for %s at %d: %s", symbol, boundary, reason)
+        self.db.execute("""
+            INSERT INTO audit_log(ts_ms,actor,event_type,entity_type,entity_id,summary,details_json)
+            VALUES (?,'SYSTEM','FUNDING_MISSED','position',?,?,
+                    json_object('symbol',?,'funding_boundary_ms',?,'reason',?))
+        """, (now, position_id, f"Funding missed: {reason}", symbol, boundary, reason))
+
+    def audit_passed_settlements(self, now, max_age):
+        # A known settlement whose window closed with no charge, e.g. after a stalled loop or a restart.
+        for symbol, scheduled in self.schedules.items():
+            if now - scheduled <= max_age:
+                continue
+            for (ident,) in self.db.execute("""
+                SELECT id FROM paper_positions WHERE venue='binance' AND market_type='perp' AND symbol=?
+                    AND opened_ts_ms<? AND (closed_ts_ms IS NULL OR closed_ts_ms>?) AND NOT EXISTS (
+                      SELECT 1 FROM paper_equity_ledger WHERE position_id=paper_positions.id
+                      AND funding_boundary_ms=?)
+            """, (symbol, scheduled, scheduled, scheduled)).fetchall():
+                self.audit_missed_funding(now, ident, symbol, scheduled, "settlement window passed before funding ran")
+
     def fund(self, now):
-        boundary = now - now % FUNDING_INTERVAL
+        # A known schedule must name this exact hour. Marks without one settle on the 8 h UTC grid.
+        boundary = now - now % FUNDING_HOUR
         max_age = self.config["max_funding_age_ms"]
         if self.settled_boundary is not None and boundary <= self.settled_boundary:
             return
-        if now - boundary > max_age:
+        if now - boundary > max_age and not self.schedules:
             self.settled_boundary = boundary
             return
         self.store.check_disk(now)
         with transaction(self.db):
-            positions = records(self.db, """
+            self.audit_passed_settlements(now, max_age)
+            positions = [] if now - boundary > max_age else records(self.db, """
                 SELECT * FROM paper_positions WHERE status='OPEN' AND venue='binance'
                     AND market_type='perp' AND opened_ts_ms<? AND NOT EXISTS (
                       SELECT 1 FROM paper_equity_ledger WHERE position_id=paper_positions.id
@@ -515,13 +562,15 @@ class Paper:
             """, (boundary, boundary))
             for p in positions:
                 item = self.marks.get(p["symbol"])
+                scheduled = self.schedules.get(p["symbol"])
+                if (scheduled != boundary) if scheduled is not None else boundary % FUNDING_INTERVAL:
+                    continue
                 if item is None or not (
                         boundary - max_age <= item[1].source_ts_ms <= boundary
                         and item[0] <= boundary
                         and item[1].source_ts_ms <= item[0] + MAX_FUTURE_SKEW_MS
                         and item[1].next_funding_ts_ms in (None, boundary)):
-                    LOG.warning("no eligible pre-boundary funding observation for %s at %d",
-                                p["symbol"], boundary)
+                    self.audit_missed_funding(now, p["id"], p["symbol"], boundary, "no eligible pre-boundary mark")
                     continue
                 received, mark = item
                 sign = 1 if p["direction"] == "LONG" else -1
