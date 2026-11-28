@@ -69,6 +69,14 @@ def account_state(db, starting, *, partials=None):
     return Account(balance, math.fsum((balance, unrealized)), opened)
 
 
+def execution_paused(db):
+    # Replay databases have no desk settings; only an explicit PAUSED blocks entries.
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_settings'").fetchone():
+        return False
+    row = db.execute("SELECT json_extract(value_json,'$') FROM runtime_settings WHERE key='execution_mode'").fetchone()
+    return bool(row) and row[0] == "PAUSED"
+
+
 def reserved_margin(db, excluding=None):
     return db.execute("""
         SELECT COALESCE(SUM(margin_used_usd + fees_usd),0)
@@ -228,6 +236,8 @@ class Paper:
             leverage, margin_mode = 1, "CROSS"
         elif type(leverage) is not int or not 1 <= leverage <= 100 or margin_mode not in MARGIN_MODES:
             raise ValueError("invalid paper leverage or margin mode")
+        if execution_paused(self.db):
+            return None, "EXECUTION_PAUSED"
         account = self.account()
         _, halted = self.risk_state(now, account.equity)
         if halted:

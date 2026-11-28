@@ -76,3 +76,26 @@ def test_approved_margin_order_risks_at_most_the_configured_percent(store):
     stop_fill = stop * (1 - slip)
     loss = qty * ((entry - stop_fill) + fee * (entry + stop_fill))
     assert loss <= 100 + 1e-6
+
+
+def test_paused_mode_blocks_strategy_entries(store):
+    import json
+    from sentinel.paper import Paper
+    from sentinel.regime import classify
+    from test_paper import NOW as PAPER_NOW, submit
+    with store.db:
+        store.db.execute("UPDATE runtime_settings SET value_json=? WHERE key='execution_mode'", (json.dumps("PAUSED"),))
+    paper = Paper(store, CONFIG["paper"], PAPER_NOW)
+    regime = classify(store, PAPER_NOW, CONFIG["regime"], [])
+    assert submit(paper, regime) == "REJECTED_RISK"
+    assert store.db.execute("SELECT rejection_reason FROM signals").fetchone() == ("EXECUTION_PAUSED",)
+    assert not store.db.execute("SELECT 1 FROM paper_positions").fetchall()
+
+
+def test_strategy_auto_execution_is_off_unless_configured(store):
+    from sentinel.phase2 import PaperRuntime
+    settings = {key: value for key, value in CONFIG.items() if key != "auto_execute_v1"}
+    runtime_ = PaperRuntime(None, store, settings, NOW)
+    runtime_.regime = object()  # Would raise if evaluation went past the auto_execute_v1 gate.
+    runtime_.evaluate(NOW)
+    assert runtime_.evaluations == 0

@@ -42,7 +42,7 @@ class PaperRuntime:
         self.paper.on_mark(symbol, mark, received)
 
     def evaluate(self, now):
-        if not self.config.get("auto_execute_v1", True):
+        if not self.config.get("auto_execute_v1", False):
             return
         if self.regime is None or not 0 <= now - self.regime.ts_ms <= 2 * self.config["regime"]["poll_sec"] * 1000:
             return
