@@ -11,11 +11,12 @@ from pathlib import Path
 from aiohttp import ClientSession, ClientTimeout, web
 
 from .calendar import calendar_status
-from .desk import (Conflict, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
+from .desk import (Conflict, audit, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
                    instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
 from .integrations import (active_symbols, audit_management, credentials_for, edit_integration, get_row, legacy_env,
                            read_secrets, secrets_path, snapshot_integrations, test_connection)
 from .models import utc_ms
+from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .outcomes import outcome_summary
 from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote
 from .paper import MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, has_active_desk, margin_metrics, records, transaction
@@ -179,6 +180,10 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
         trade_columns += ",trailing_stop_pct,peak_favorable_price,realized_partial_pnl_usd"
     if has_leverage:
         trade_columns += ",margin_mode,leverage,margin_used_usd,liquidation_price"
+    journal = has_journal(db)
+    if journal:
+        trade_columns += (",approval_to_fill_ms,ref_to_fill_drift_bps,entry_quote_source,entry_quote_age_ms,"
+                          "journal_tags_json,journal_note")
     if has_radar:
         trade_columns += """, (SELECT l.equity_usd FROM paper_equity_ledger l
             WHERE l.ts_ms=p.opened_ts_ms AND l.position_id=p.id AND l.event_type='OPEN'
@@ -199,6 +204,9 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
         "equity_curve": equity_curve(db, now),
         "news": news, "feed_health": paper["feed_health"],
     }
+    for position in dashboard["open_positions"] + dashboard["closed_positions"]:
+        if journal:
+            position["journal_tags"] = json.loads(position.pop("journal_tags_json"))
     if not has_radar:
         return dashboard
     for position in dashboard["open_positions"]:
@@ -219,6 +227,15 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
                   for q in dashboard["market_tape"]["crypto"] if q["market_type"] == "perp" and not q["is_delayed"]}
         dashboard["account"].update(margin_metrics(dashboard["open_positions"], prices, dashboard["account"]["equity_usd"]))
         dashboard["outcome_summary"] = outcome_summary(db)
+        dashboard["calibration"] = calibration(db)
+    if journal:
+        dashboard["execution_quality"] = execution_quality(db, account["starting_balance_usd"])
+        dashboard["auto_readiness"] = auto_readiness(account, account["scorecard"], dashboard["feed_health"], now)
+        for position in dashboard["closed_positions"]:
+            position["partials"] = rows(db, """
+                SELECT id,ts_ms,close_pct,qty_closed,exit_price,net_pnl_usd FROM position_partials
+                WHERE position_id=? ORDER BY ts_ms,id
+            """, (position["id"],)) if active_desk else []
         scan = rows(db, "SELECT ts_ms,checked_count,candidates_count FROM radar_scans ORDER BY ts_ms DESC,id DESC LIMIT 1")
         dashboard["last_scan"] = scan[0] if scan else None
         dashboard["proposal_mover_quotes"] = rows(db, """
@@ -270,6 +287,9 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
         db.execute("PRAGMA foreign_keys=ON")
         if action == "manual":
             return submit_manual(db, utc_ms(), payload, quote, limits)
+        if action == "journal":
+            with transaction(db):
+                return update_journal(db, utc_ms(), ident, payload, audit)
         return control(db, utc_ms(), action, ident, payload, max_risk_pct=limits["max_risk_pct"],
                        max_open_positions=limits["max_open_positions"], paper_config=limits)
 
@@ -529,7 +549,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
 
     def action_handler(action, *, management=False):
         async def handle(request):
-            check_loopback(request, require_origin=management or action in {"modify", "manual"}, require_action=True)
+            check_loopback(request, require_origin=management or action in {"modify", "manual", "journal"}, require_action=True)
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(reason="application/json required")
             try:
@@ -583,6 +603,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         app.router.add_post("/api/proposals/{id:\\d+}/" + action, action_handler(action))
     app.router.add_post(r"/api/positions/{id:\d+}/close", action_handler("close"))
     app.router.add_post(r"/api/positions/{id:\d+}/modify", action_handler("modify"))
+    app.router.add_post(r"/api/positions/{id:\d+}/journal", action_handler("journal"))
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
     app.router.add_post("/api/integrations", action_handler("add", management=True))

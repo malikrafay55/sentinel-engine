@@ -34,7 +34,7 @@ def test_v5_rows_preserved(tmp_path):
         tables = ("audit_log", "radar_scans", "runtime_settings", "trade_proposals", "paper_positions")
         before = {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in tables}
     with closing(open_db(path)) as db:
-        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (10,)
+        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (11,)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         for table, expected in before.items():
