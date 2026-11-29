@@ -23,6 +23,7 @@ from .radar_feeds import (CORE, DEFAULT_MOVER_EXCLUSIONS, FEED_ERRORS, fetch_equ
                           fetch_open_perp, fetch_perp_prices, local_date, mover_threshold, save_equity)
 from .sec import Directory, FILINGS, filing_entry, filing_index_items, ticker_directory
 from .journal import fill_telemetry, has_journal, record_fill_telemetry
+from .market_intel import regime_risk
 from .orders import approval_tp1, resolve_proposal
 from .signal_rules import TECHNICAL_KEYS, default_rules, indicators, score_breakdown
 from .strategies.base import Idea
@@ -187,6 +188,9 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
         reason += f". Major economic event window active: {event['name']}. Review before approving"
     if gap_warning:
         reason += f". Gap extension {gap:+.2f}%; review liquidity and chase risk"
+    risk_pct, playbook_note = regime_risk(db, 1.0)
+    if playbook_note:
+        reason += f". {playbook_note}"
     with transaction(db):
         if db.execute("""
             SELECT 1 FROM trade_proposals WHERE symbol=? AND direction=? AND created_ts_ms>?
@@ -221,7 +225,7 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
         """, (now, now + TTL, status, "AUTO" if approval else None, asset, symbol,
               "binance" if moves else "yahoo_finance", "perp" if moves else "equity_sim",
               direction, trigger, catalyst_score, tech, macro, score, price, gap, int(gap_warning),
-              stop, target, 1.0, headline.title if headline else None, headline.url if headline else None,
+              stop, target, risk_pct, headline.title if headline else None, headline.url if headline else None,
               reason, regime["id"] if regime else None, now if approval else None,
               "Passed automatic routing guards" if approval else None, int(event is not None),
               ",".join(item["code"] for item in sec_items) or None,
@@ -236,7 +240,8 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
               trigger=trigger, score=score, gap_warning=gap_warning, mode=config["execution_mode"],
               event_risk_warning=bool(event), sec_item_codes=[item["code"] for item in sec_items],
               components={**components, "macro": macro, "catalyst": catalyst_score},
-              stop_width=width, stop_width_source=width_source, indicator_breakdown=breakdown)
+              stop_width=width, stop_width_source=width_source, indicator_breakdown=breakdown,
+              suggested_risk_pct=risk_pct, regime_sizing=playbook_note)
         if approval:
             audit(db, now, "SYSTEM", "PROPOSAL_APPROVED", "proposal", ident, "Automatic paper approval")
     return ident, status, score, gap_warning

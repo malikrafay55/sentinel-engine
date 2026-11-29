@@ -19,9 +19,10 @@ from .integrations import (active_symbols, audit_management, credentials_for, ed
                            read_secrets, secrets_path, snapshot_integrations, test_connection)
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
+from .market_intel import cached_market_intel
 from .orders import cancel_order, is_conditional, order_rows, place_conditional
 from .outcomes import outcome_summary, simulate_calibration
-from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote
+from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote, funding_scanner
 from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, active_season, has_active_desk, has_tp1, margin_metrics,
                     order_reserved,
                     period_loss_pct,
@@ -308,6 +309,10 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     alerts = alert_rows(db)
     if alerts is not None:
         dashboard["price_alerts"] = alerts
+    funding = funding_scanner(db, now)
+    if funding is not None:
+        dashboard["funding_scanner"] = funding
+        dashboard["market_intel"] = cached_market_intel(db, now)
     orders = order_rows(db)
     if orders is not None:
         dashboard["working_orders"] = orders

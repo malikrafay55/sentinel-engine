@@ -534,6 +534,10 @@ function renderRegime() {
       metric("DXY", percent(r.dxy_change_pct,true), tone(r.dxy_change_pct)));
   } else empty(region, "Awaiting a regime snapshot");
   text("regime-time", r ? stamp(r.ts_ms,true) : "");
+  const playbook = snapshot.market_intel?.active_playbook;
+  $("playbook-note").hidden = !playbook?.active;
+  text("playbook-note", playbook?.active ? number(playbook.factor, 2).replace(/\.?0+$/, "") + "× risk active ("
+    + playbook.reasons.join(", ") + "). New ideas suggest smaller size." : "");
   const tape = snapshot.market_tape;
   $("quote-freshness").replaceChildren(...[
     ["Crypto", list(tape?.crypto), "received_ts_ms", true],
@@ -1849,6 +1853,85 @@ function marketTrade(symbol, market, livePrice) {
   return group;
 }
 
+// Phase 15B: funding scanner, sector pulse and correlations.
+let fundingSort = {key:"funding_8h_bps", ascending:false, magnitude:true};
+let intelView = "sectors";
+
+function crowdingLabel(tag) {
+  return tag === "CROWDED_LONG" ? "Crowded long" : tag === "CROWDED_SHORT" ? "Crowded short" : "—";
+}
+
+function renderFunding() {
+  const rows = list(snapshot.funding_scanner);
+  $("funding-card").hidden = snapshot.funding_scanner === undefined;
+  const newest = rows.length ? Math.max(...rows.map(row => row.received_ts_ms)) : null;
+  text("funding-age", newest ? duration(age(newest), true) + " old" : "No fresh scan");
+  const value = row => fundingSort.key === "funding_8h_bps" && fundingSort.magnitude ? Math.abs(row.funding_8h_bps) : row[fundingSort.key];
+  const sorted = rows.slice().sort((a, b) => {
+    const left = value(a), right = value(b);
+    const order = typeof left === "string" || typeof right === "string" ? String(left ?? "").localeCompare(String(right ?? ""))
+      : (left ?? -Infinity) - (right ?? -Infinity);
+    return (fundingSort.ascending ? 1 : -1) * order || a.symbol.localeCompare(b.symbol);
+  });
+  for (const button of nodes("#funding-sort button")) {
+    const cell = button.closest("th");
+    if (button.dataset.key === fundingSort.key) cell.setAttribute("aria-sort", fundingSort.ascending ? "ascending" : "descending");
+    else cell.removeAttribute("aria-sort");
+  }
+  table("funding-body", sorted, row => [[row.symbol, "mono"], [number(row.funding_8h_bps, 2, true), "num " + tone(row.funding_8h_bps)],
+    [percent(row.annualized_funding_pct, true), "num"], [number(row.basis_bps, 1, true), "num"],
+    [duration(Math.max(0, row.next_funding_ts_ms - serverNow()) / 1000, true), "num mono"],
+    [crowdingLabel(row.extreme_tag), row.extreme_tag ? "amber-text" : "meta"],
+    marketTrade(row.symbol, "perp", row.mark_price)], 7, "Waiting for the funding scan (needs Binance futures access)");
+}
+
+function renderIntel() {
+  const intel = snapshot.market_intel;
+  $("intel-card").hidden = !intel;
+  if (!intel) return;
+  selected("[data-intel]", "intel", intelView);
+  $("intel-sectors").hidden = intelView !== "sectors";
+  $("intel-correlations").hidden = intelView !== "correlations";
+  const sectors = list(intel.sectors);
+  const widest = Math.max(1, ...sectors.map(row => Math.abs(row.avg_day_change_pct)));
+  if (!sectors.length) empty($("intel-sectors"), "No stock quotes yet");
+  else $("intel-sectors").replaceChildren(...sectors.map(row => {
+    const line = el("div", "sector-row");
+    const bar = el("div", "sector-bar");
+    const fill = el("span", row.avg_day_change_pct >= 0 ? "up" : "down");
+    fill.style.width = (50 * Math.abs(row.avg_day_change_pct) / widest) + "%";
+    bar.append(fill);
+    line.append(el("strong", "", row.sector), bar, el("span", "num " + tone(row.avg_day_change_pct), percent(row.avg_day_change_pct, true)),
+      el("span", "meta", "Leader " + row.leader_symbol + " " + percent(row.leader_change_pct, true)
+        + (row.symbol_count > 1 ? ", laggard " + row.laggard_symbol + " " + percent(row.laggard_change_pct, true) : "")));
+    return line;
+  }));
+  const pairs = list(intel.correlations);
+  const names = [];
+  for (const pair of pairs) for (const [symbol, label] of [[pair.a, pair.label.split("–")[0]], [pair.b, pair.label.split("–")[1]]])
+    if (!names.some(item => item[0] === symbol)) names.push([symbol, label]);
+  const lookup = (a, b) => pairs.find(pair => (pair.a === a && pair.b === b) || (pair.a === b && pair.b === a));
+  const head = el("tr");
+  head.append(el("th"), ...names.map(([, label]) => el("th", "num", label)));
+  $("corr-head").replaceChildren(head);
+  $("corr-body").replaceChildren(...names.map(([symbol, label]) => {
+    const row = el("tr");
+    row.append(el("th", "", label), ...names.map(([other]) => {
+      if (other === symbol) return el("td", "num meta", "1.00");
+      const pair = lookup(symbol, other);
+      const r = pair?.r;
+      const cell = el("td", "num " + (r >= .6 ? "corr-strong" : r <= -.4 ? "corr-inverse" : r == null ? "meta" : ""),
+        r == null ? "—" : number(r, 2, true));
+      cell.title = pair ? pair.summary : "";
+      return cell;
+    }));
+    return row;
+  }));
+  const filled = pairs.filter(pair => pair.r != null).length;
+  text("corr-note", "Hourly returns over 7 days. Each pair needs " + intel.min_pairs + " aligned hours. " + (filled
+    ? filled + " of " + pairs.length + " pairs have enough data; — means not enough yet." : "Collecting aligned market hours…"));
+}
+
 // Phase 14E: price alerts, weekly review and Telegram commands.
 let alertDraft = null;
 let seenAlerts;
@@ -1997,6 +2080,8 @@ function renderMarkets() {
     freshness(row.received_ts_ms,row.is_delayed===1,true),
     marketTrade(row.symbol,row.market_type,Number.isFinite(row.bid) && Number.isFinite(row.ask) ? (row.bid+row.ask)/2 : null)],8,"No core crypto quotes");
   renderAlerts();
+  renderFunding();
+  renderIntel();
   table("macro-body",list(snapshot.market_tape?.macro).filter(matchesMarket),row=>[[row.symbol,"mono"],row.asset_class,
     [price(row.price),"num"],[percent(row.change_pct,true),"num "+tone(row.change_pct)],
     freshness(row.source_ts_ms,row.is_delayed===1)],5,"No macro quotes");
@@ -2445,6 +2530,11 @@ function syncEngineInputs() {
   $("min-score-range").value = state.auto_min_score;
   $("max-auto").value = state.auto_max_daily_trades;
   $("gap-chase").checked = state.auto_allow_gap_chase;
+  $("playbook-fields").hidden = !("risk_off_scale_factor" in state);
+  if ("risk_off_scale_factor" in state) {
+    $("risk-scaling").checked = state.regime_risk_scaling_enabled;
+    $("risk-scale").value = String(state.risk_off_scale_factor);
+  }
   if ("daily_loss_limit_pct" in state) {
     $("daily-loss-limit").value = state.daily_loss_limit_pct;
     $("weekly-loss-limit").value = state.weekly_loss_limit_pct;
@@ -2863,7 +2953,9 @@ function updateEngineDraft() {
     || $("max-auto").valueAsNumber !== state.auto_max_daily_trades || $("gap-chase").checked !== state.auto_allow_gap_chase
     || ("daily_loss_limit_pct" in state && ($("daily-loss-limit").valueAsNumber !== state.daily_loss_limit_pct
       || $("weekly-loss-limit").valueAsNumber !== state.weekly_loss_limit_pct
-      || $("max-same-direction").valueAsNumber !== state.max_same_direction_crypto));
+      || $("max-same-direction").valueAsNumber !== state.max_same_direction_crypto))
+    || ("risk_off_scale_factor" in state && ($("risk-scaling").checked !== state.regime_risk_scaling_enabled
+      || Number($("risk-scale").value) !== state.risk_off_scale_factor));
   renderSettings();
 }
 
@@ -2875,6 +2967,8 @@ async function saveEngine(event) {
   if ("daily_loss_limit_pct" in currentSettings()) Object.assign(payload, {
     daily_loss_limit_pct:$("daily-loss-limit").valueAsNumber, weekly_loss_limit_pct:$("weekly-loss-limit").valueAsNumber,
     max_same_direction_crypto:$("max-same-direction").valueAsNumber});
+  if ("risk_off_scale_factor" in currentSettings()) Object.assign(payload, {
+    regime_risk_scaling_enabled:$("risk-scaling").checked, risk_off_scale_factor:Number($("risk-scale").value)});
   if (payload.execution_mode === "AUTO" && currentSettings().execution_mode !== "AUTO") {
     const detail = "Minimum score: " + payload.auto_min_score + "\nDaily auto cap: " + payload.auto_max_daily_trades
       + "\nGap chasing: " + (payload.auto_allow_gap_chase ? "Allowed" : "Blocked");
@@ -3222,6 +3316,8 @@ $("max-auto").addEventListener("input",updateEngineDraft);
 for (const id of ["daily-loss-limit","weekly-loss-limit","max-same-direction"]) $(id).addEventListener("input",updateEngineDraft);
 for (const id of ["flatten-all","settings-flatten"]) $(id).addEventListener("click",flattenAll);
 $("gap-chase").addEventListener("change",updateEngineDraft);
+$("risk-scaling").addEventListener("change",updateEngineDraft);
+$("risk-scale").addEventListener("change",updateEngineDraft);
 $("engine-form").addEventListener("submit",saveEngine);
 $("reset-engine").addEventListener("click",()=>{
   engineDirty=false;
@@ -3254,6 +3350,16 @@ $("pref-notification").addEventListener("change",async event=>{
     savePreferences({notification:false});
     notify("Browser notifications unavailable",true);
   }
+});
+for (const button of nodes("#funding-sort button")) button.addEventListener("click",()=>{
+  const key = button.dataset.key;
+  fundingSort = {key, ascending:fundingSort.key === key ? !fundingSort.ascending : key === "symbol" || key === "next_funding_ts_ms",
+    magnitude:false};
+  if (snapshot) renderFunding();
+});
+for (const button of nodes("[data-intel]")) button.addEventListener("click",()=>{
+  intelView = button.dataset.intel;
+  if (snapshot) renderIntel();
 });
 for (const button of nodes("[data-trade-scope]")) button.addEventListener("click",()=>{
   tradeScope = button.dataset.tradeScope;

@@ -60,6 +60,7 @@
             <div class="card-head"><h2 title="Risk-On means markets are more willing to take risk. Risk-Off means caution. Market Closed means the main US stock session is closed.">Market Mood</h2><span id="regime-age" class="meta">—</span></div>
             <div id="regime-metrics" class="regime-metrics"></div>
             <p class="meta"><span id="regime-time"></span> <span id="vol-badge"></span></p>
+            <p id="playbook-note" class="meta amber-text" hidden></p>
           </div>
           <div class="freshness-pane">
             <h2>Data Freshness</h2>
@@ -149,6 +150,22 @@
           <h3 class="subhead">Recently triggered or cancelled</h3>
           <div class="table-scroll"><table aria-label="Recent price alerts"><thead><tr><th>Symbol</th><th>Condition</th><th class="num">Target</th><th>Result</th><th>Time</th></tr></thead><tbody id="alerts-history"></tbody></table></div>
           <p class="meta">Alerts are checked every 10 seconds while the engine runs, and sent to Telegram when it is set up.</p>
+        </article>
+        <article class="card s6" id="funding-card">
+          <div class="card-head"><h2>Funding &amp; Basis Scanner</h2><span id="funding-age" class="meta">—</span></div>
+          <div class="table-scroll scroll-card"><table aria-label="Perpetual funding and basis">
+            <thead><tr id="funding-sort"><th><button data-key="symbol">Symbol</button></th><th class="num"><button data-key="funding_8h_bps">Funding (8h bps)</button></th><th class="num"><button data-key="annualized_funding_pct">APR %</button></th><th class="num"><button data-key="basis_bps">Basis bps</button></th><th class="num"><button data-key="next_funding_ts_ms">Next Funding</button></th><th><button data-key="extreme_tag">Crowding</button></th><th><span class="sr-only">Trade</span></th></tr></thead>
+            <tbody id="funding-body"></tbody></table></div>
+          <p class="meta">Positive funding means longs pay shorts. Crowded means at least 5 bps per 8 hours (about 55% a year), where squeezes against the crowd are more likely.</p>
+        </article>
+        <article class="card s6" id="intel-card">
+          <div class="card-head"><h2>Sector Pulse &amp; Correlation</h2>
+            <div class="segment" role="group" aria-label="Market intelligence view"><button type="button" data-intel="sectors" aria-pressed="true">Sector Strength</button><button type="button" data-intel="correlations" aria-pressed="false">7D Correlations</button></div></div>
+          <div id="intel-sectors" class="sector-list"></div>
+          <div id="intel-correlations" hidden>
+            <div class="table-scroll"><table class="corr-table" aria-label="Seven day hourly return correlations"><thead id="corr-head"></thead><tbody id="corr-body"></tbody></table></div>
+            <p id="corr-note" class="meta"></p>
+          </div>
         </article>
         <article class="card s12">
           <div class="card-head"><h2>Market Indicators &amp; Commodities</h2><span class="badge amber">DELAYED CONTEXT</span></div>
@@ -246,6 +263,10 @@
                 <div class="form-row"><label for="max-same-direction">Max Same-Direction Crypto Trades (1–3)</label><input id="max-same-direction" type="number" required min="1" max="3" step="1"></div>
               </div>
               <p id="loss-limit-help" class="meta">Loss limits pause new entries when equity falls that far below its level at 00:00 UTC (daily) or Monday 00:00 UTC (weekly). Exits keep running. 0 turns a limit off. Each limit trips once per period, so resuming keeps you in control until the next period.</p>
+              <div id="playbook-fields" class="form-grid playbook-fields">
+                <label class="toggle-row"><input id="risk-scaling" class="switch" type="checkbox"><span>Auto-Reduce Size in Risk-Off / High Volatility<small class="meta">New trade ideas suggest a smaller risk % while the market mood is Risk-Off or volatility is High.</small></span></label>
+                <div class="form-row"><label for="risk-scale">Scale Factor</label><select id="risk-scale"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1.0×</option></select></div>
+              </div>
               <label class="toggle-row"><input id="gap-chase" class="switch" type="checkbox"><span>Allow automatic trades after a big price gap<small class="amber-text">Allows automatic entries on proposals flagged for a gap of 5% or more.</small></span></label>
               <div class="actions"><button id="save-engine" type="submit" class="button primary" disabled>Save Engine Controls</button><button id="reset-engine" type="button" class="button" disabled>Reset</button></div>
             </fieldset>

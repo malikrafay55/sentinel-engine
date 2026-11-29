@@ -472,3 +472,16 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .scale-exit .toggle-row { margin-top:8px; }
 .working-orders { margin-top:12px; }
 .tp1-note { color:var(--muted); }
+
+/* Phase 15B market intelligence */
+.sector-list { display:grid; gap:10px; margin-top:6px; }
+.sector-row { display:grid; grid-template-columns:minmax(110px,1fr) minmax(90px,1.4fr) 64px; gap:4px 10px; align-items:center; font-size:12px; }
+.sector-row .meta { grid-column:1 / -1; font-size:11px; }
+.sector-bar { position:relative; height:6px; background:var(--elevated); border-radius:3px; }
+.sector-bar span { position:absolute; top:0; bottom:0; left:50%; border-radius:3px; }
+.sector-bar span.up { background:#6EE7A0; }
+.sector-bar span.down { background:#F47174; transform:translateX(-100%); }
+.corr-table th, .corr-table td { padding:6px 8px; font-size:12px; }
+.corr-strong { color:#6EE7A0; }
+.corr-inverse { color:#F47174; }
+.playbook-fields { align-items:end; margin-top:8px; }
