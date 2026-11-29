@@ -269,7 +269,7 @@
               <p id="mode-readiness" class="meta" role="status"></p>
               <div class="form-grid">
                 <div class="form-row"><label for="min-score">Minimum Auto Score</label><div class="range-group"><input id="min-score-range" type="range" min="0" max="100" step="1" aria-label="Minimum auto score slider"><input id="min-score" type="number" required min="0" max="100" step="1"></div></div>
-                <div class="form-row"><label for="max-auto">Daily Auto Cap</label><div class="meter-group"><input id="max-auto" type="number" required min="0" max="5" step="1"><div><meter id="auto-meter" min="0" max="5" value="0" aria-label="Auto trades used today"></meter><p id="auto-usage" class="meta mono">—</p></div></div></div>
+                <div class="form-row"><label for="max-auto">Daily Auto Cap</label><div class="meter-group"><input id="max-auto" type="number" required min="0" max="15" step="1"><div><meter id="auto-meter" min="0" max="5" value="0" aria-label="Auto trades used today"></meter><p id="auto-usage" class="meta mono">—</p></div></div></div>
                 <div class="form-row"><label for="daily-loss-limit">Daily Loss Auto-Pause (%)</label><input id="daily-loss-limit" type="number" required min="0" max="25" step="0.1" aria-describedby="loss-limit-help"></div>
                 <div class="form-row"><label for="weekly-loss-limit">Weekly Loss Auto-Pause (%)</label><input id="weekly-loss-limit" type="number" required min="0" max="50" step="0.1" aria-describedby="loss-limit-help"></div>
                 <div class="form-row"><label for="max-same-direction">Max Same-Direction Crypto Trades (1–3)</label><input id="max-same-direction" type="number" required min="1" max="3" step="1"></div>
@@ -289,6 +289,21 @@
           <dl class="facts"><div><dt>Starting balance</dt><dd id="guard-start">—</dd></div><div><dt>Down from peak</dt><dd id="guard-dd">—</dd></div><div><dt>Drawdown halt</dt><dd class="mono">15%</dd></div><div><dt>Today's loss</dt><dd id="guard-day" class="mono">—</dd></div><div><dt>This week's loss</dt><dd id="guard-week" class="mono">—</dd></div><div><dt>Safety status</dt><dd id="guard-state">—</dd></div></dl>
           <button id="settings-flatten" class="button ghost-danger" type="button">Flatten All &amp; Pause</button>
           <p class="meta">Queues a full close for every open paper trade at the next quote and switches the desk to Paused.</p>
+        </article>
+        <article class="card s12" id="learning-card" hidden>
+          <div class="card-head"><h2>Self-Improving Auto</h2><span id="learning-status" class="meta">—</span></div>
+          <p class="meta">Learns small, bounded adjustments from closed paper trades: indicator weights by at most 3, the minimum auto score by at most 2, and the ATR stop by 0.1. Each change is learned on older trades and must beat the current settings on the newest 30% before it is kept. A learned change that falls clearly behind is rolled back automatically.</p>
+          <form id="learning-form" class="learning-form">
+            <label class="toggle-row"><input id="learning-enabled" class="switch" type="checkbox"><span>Let Sentinel improve its AUTO settings<small class="meta">Runs at most hourly, after enough new trades close.</small></span></label>
+            <div class="form-row"><span class="field-label">When a change passes</span><div class="segment" role="group" aria-label="Apply mode"><button type="button" data-learning-mode="ADVISORY" aria-pressed="true">Ask me first</button><button type="button" data-learning-mode="AUTO_APPLY" aria-pressed="false">Apply automatically</button></div></div>
+            <div class="form-row"><label for="learning-cycle">Trades between cycles (10–50)</label><input id="learning-cycle" type="number" min="10" max="50" step="1" required></div>
+            <div class="form-row"><label for="learning-target">Proving target (150–500 trades)</label><input id="learning-target" type="number" min="150" max="500" step="1" required></div>
+            <div class="actions"><button id="learning-save" class="button primary" type="submit" disabled>Save Learning Settings</button><button id="learning-run" class="button" type="button">Run Learning Cycle Now</button></div>
+          </form>
+          <p id="learning-message" class="meta" role="status"></p>
+          <div class="table-scroll"><table aria-label="Policy revisions"><thead><tr><th>Version</th><th>Source</th><th>Status</th><th>What changed</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="revision-body"></tbody></table></div>
+          <h3 class="subhead">Learned setup memory</h3>
+          <div class="table-scroll"><table aria-label="Learned setup buckets"><thead><tr><th>Setup</th><th>Sizing</th><th class="num">Expectancy (shrunk)</th><th class="num">Trades / ideas</th><th>Why</th><th><span class="sr-only">Reset</span></th></tr></thead><tbody id="bucket-body"></tbody></table></div>
         </article>
         <article class="card s6" id="season-settings">
           <div class="card-head"><h2>Paper Account &amp; Seasons</h2></div>

@@ -838,6 +838,107 @@ function svgNode(name, fields = {}, label) {
 }
 
 let chartSignature = "";
+// Phase 16B: self-improving AUTO.
+let learningMode = "ADVISORY";
+let learningDirty = false;
+const ORIGIN_NAMES = {BASELINE:"Baseline", LEARNER:"Learned", ROLLBACK:"Rollback", USER:"You"};
+const STATUS_NAMES = {PROPOSED:"Waiting for you", ACTIVE:"Active", SUPERSEDED:"Replaced", REJECTED:"Rejected", ROLLED_BACK:"Rolled back"};
+
+function syncLearningInputs() {
+  const state = currentSettings() ?? {};
+  $("learning-enabled").checked = Boolean(state.auto_self_improve_enabled);
+  learningMode = state.learning_apply_mode ?? "ADVISORY";
+  selected("[data-learning-mode]", "learningMode", learningMode);
+  $("learning-cycle").value = state.learning_cycle_trades ?? 15;
+  $("learning-target").value = state.graduation_target_trades ?? 200;
+}
+
+function updateLearningDraft() {
+  const state = currentSettings() ?? {};
+  learningDirty = $("learning-enabled").checked !== Boolean(state.auto_self_improve_enabled) || learningMode !== state.learning_apply_mode
+    || $("learning-cycle").valueAsNumber !== state.learning_cycle_trades || $("learning-target").valueAsNumber !== state.graduation_target_trades;
+  $("learning-save").disabled = !learningDirty;
+}
+
+function renderLearning() {
+  const learning = snapshot.learning;
+  $("learning-card").hidden = !learning || !("auto_self_improve_enabled" in (currentSettings() ?? {}));
+  if ($("learning-card").hidden) return;
+  if (!learningDirty && !$("learning-form").contains(document.activeElement)) syncLearningInputs();
+  const active = learning.active_revision;
+  const closed = snapshot.account?.scorecard?.trades_total ?? 0;
+  const target = currentSettings().graduation_target_trades;
+  text("learning-status", (active ? "Policy v" + active.version_number + " (" + ORIGIN_NAMES[active.origin] + ")" : "No policy recorded yet")
+    + ", " + learning.trades_since_cycle + " trades since it took effect, " + Math.min(closed, target) + " of " + target + " proving trades");
+  table("revision-body", list(learning.revisions), row => {
+    const actions = el("span", "row-actions");
+    if (row.status === "PROPOSED") actions.append(action("Activate", () => learningAction("/api/learning/revisions/" + row.id + "/activate",
+      "Activate policy v" + row.version_number + "?", row.summary)), action("Reject", () => learningAction(
+      "/api/learning/revisions/" + row.id + "/reject", "Reject policy v" + row.version_number + "?", "It stays in history and is never applied.")));
+    else if (row.status !== "ACTIVE" && row.status !== "REJECTED") actions.append(action("Revert to this", () => learningAction(
+      "/api/learning/revisions/" + row.id + "/activate", "Revert to policy v" + row.version_number + "?",
+      "Its weights, minimum score, ATR stop and setup memory replace the current ones.")));
+    return [["v" + row.version_number, "mono"], ORIGIN_NAMES[row.origin] ?? row.origin,
+      [STATUS_NAMES[row.status] ?? row.status, row.status === "PROPOSED" ? "amber-text" : row.status === "ROLLED_BACK" ? "rose-text" : ""],
+      row.summary, [stamp(row.created_ts_ms), "mono"], actions];
+  }, 6, "Turn learning on, or run a cycle, to record the baseline");
+  table("bucket-body", list(learning.buckets), row => [[row.bucket_key.split("|").join(", "), "mono"],
+    [row.action === "SUPPRESSED" ? "Skipped by AUTO" : row.action === "PROBE_HALF" ? "Half size" : "Normal",
+      row.action === "SUPPRESSED" ? "rose-text" : row.action === "PROBE_HALF" ? "amber-text" : ""],
+    [number(row.shrunk_avg_r, 2, true) + "R", "num"], [row.sample_executed + " / " + row.sample_shadow, "num"], row.reason,
+    row.action === "NORMAL" ? "" : action("Reset", () => learningAction("/api/learning/buckets/" + encodeURIComponent(row.bucket_key) + "/reset",
+      "Reset " + row.bucket_key + "?", "AUTO goes back to normal size for this setup until the next learning cycle."))],
+    6, "No setups learned yet");
+}
+
+async function learningAction(path, title, detail) {
+  if (!await confirmAction(title, detail, "Confirm")) return;
+  try {
+    await post(path, {});
+    notify("Done");
+    await refresh();
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+async function runLearningNow() {
+  $("learning-run").disabled = true;
+  text("learning-message", "Running…");
+  try {
+    const result = await post("/api/learning/run", {});
+    text("learning-message", result.status === "NO_CHANGE" ? "No change: " + (result.reason ?? "nothing passed the holdout check.")
+      : result.status === "ACTIVATED" ? "A new policy passed and is now active." : result.status === "PROPOSED"
+      ? "A new policy passed and is waiting for your review below." : "Learning is not available on this database yet.");
+    await refresh();
+  } catch (error) {
+    text("learning-message", error.message);
+  } finally {
+    $("learning-run").disabled = false;
+  }
+}
+
+async function saveLearning(event) {
+  event.preventDefault();
+  if (!$("learning-form").reportValidity()) return;
+  const enabling = $("learning-enabled").checked && !currentSettings().auto_self_improve_enabled;
+  if (enabling && learningMode === "AUTO_APPLY" && !await confirmAction("Let Sentinel apply changes itself?",
+    "Each change is small and must pass a holdout check, and losing changes roll back automatically. It stays paper only.", "Turn On")) return;
+  $("learning-save").disabled = true;
+  try {
+    const saved = await post("/api/settings/mode", {auto_self_improve_enabled:$("learning-enabled").checked,
+      learning_apply_mode:learningMode, learning_cycle_trades:$("learning-cycle").valueAsNumber,
+      graduation_target_trades:$("learning-target").valueAsNumber});
+    snapshot.settings = saved;
+    learningDirty = false;
+    syncLearningInputs();
+    notify("Learning settings saved");
+  } catch (error) {
+    notify(error.message, true);
+    updateLearningDraft();
+  }
+}
+
 // Phase 15C: watchdog, storage and the command palette.
 const CHECK_NAMES = {QUOTE_FREEZE:"Crypto quotes frozen", HIGH_FILL_DRIFT:"High fill drift", WAL_BLOAT:"Write-ahead log growing",
   DB_GROWTH:"Database or disk size", PROPOSAL_BURST:"Burst of trade ideas", DISCONNECTED_ADAPTER:"Data feed disconnected"};
@@ -3104,6 +3205,7 @@ $("configure-indicators").addEventListener("click",()=>{
 });
 function renderSettings() {
   renderSeasons();
+  renderLearning();
   renderIntegrations();
   const commands = snapshot?.settings?.telegram_commands_enabled;
   $("telegram-commands").hidden = commands === undefined;
@@ -3567,6 +3669,15 @@ for (const button of nodes("[data-bench]")) button.addEventListener("click",()=>
   if (snapshot) renderChart();
 });
 $("palette-open").addEventListener("click",openPalette);
+for (const button of nodes("[data-learning-mode]")) button.addEventListener("click",()=>{
+  learningMode = button.dataset.learningMode;
+  selected("[data-learning-mode]", "learningMode", learningMode);
+  updateLearningDraft();
+});
+for (const id of ["learning-enabled","learning-cycle","learning-target"]) $(id).addEventListener("input",updateLearningDraft);
+$("learning-enabled").addEventListener("change",updateLearningDraft);
+$("learning-form").addEventListener("submit",saveLearning);
+$("learning-run").addEventListener("click",runLearningNow);
 document.addEventListener("keydown",event=>{
   if ((event.ctrlKey || event.metaKey) && !event.altKey && lower(event.key) === "k") {
     event.preventDefault();

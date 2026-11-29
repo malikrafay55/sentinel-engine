@@ -19,6 +19,13 @@ def has_telemetry(db):
     return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='trade_telemetry'").fetchone())
 
 
+def _active_policy(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='policy_revisions'").fetchone():
+        return None
+    row = db.execute("SELECT id FROM policy_revisions WHERE status='ACTIVE'").fetchone()
+    return row[0] if row else None
+
+
 def _latest_regime(db):
     return next(iter(records(db, """
         SELECT macro_state,vol_state,vix_level,spx_change_pct FROM regime_snapshots ORDER BY ts_ms DESC,id DESC LIMIT 1
@@ -115,6 +122,7 @@ def capture_entry_telemetry(db, position_id, proposal, quote, meta, now, *, risk
         "leverage": position["leverage"], "margin_mode": position["margin_mode"], "sizing_mode": sizing_mode,
         "open_positions_at_entry": len(open_rows),
         "same_dir_crypto_at_entry": sum(1 for m, d in open_rows if m in ("spot", "perp") and d == position["direction"]),
+        "policy_revision_id": _active_policy(db),
         "indicator_contributions_json": json.dumps(_contributions(db, proposal["id"] if proposal is not None else None),
                                                    allow_nan=False),
     }

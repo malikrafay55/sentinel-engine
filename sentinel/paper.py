@@ -271,6 +271,7 @@ class Paper:
 
         # Replays keep their frozen schema of results; telemetry belongs to the live desk.
         self.has_telemetry = self.DESK_GUARDS and has_telemetry(self.db)
+        self.notify = None  # Set by the radar to its Telegram sender for policy rollback alerts.
         self.has_partials = has_active_desk(self.db)
         self.marks = {}
         self.live_perp_quotes = {}
@@ -653,6 +654,9 @@ class Paper:
                     from .telemetry import finalize_exit_telemetry
 
                     finalize_exit_telemetry(self.db, p["id"], now)
+                    from .learner import check_policy_rollback
+
+                    check_policy_rollback(self.db, now, self.notify)
                 self.pending_liquidations.discard(p["id"])
                 return reason
             elif p["unrealized_pnl_usd"] != net:
