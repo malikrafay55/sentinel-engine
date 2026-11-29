@@ -54,6 +54,7 @@ def test_migrations_are_idempotent_and_use_required_pragmas(tmp_path):
                 (10, "010_hourly_funding_boundaries.sql"),
                 (11, "011_phase13c_journal_telemetry.sql"),
                 (12, "012_phase14b_portfolio_risk.sql"),
+                (13, "013_phase14d_seasons.sql"),
             ]
             tables = db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall()
             assert set(tables) == {(name,) for name in (
@@ -63,7 +64,7 @@ def test_migrations_are_idempotent_and_use_required_pragmas(tmp_path):
                 "runtime_settings", "equity_quotes", "trade_proposals", "audit_log",
                 "radar_crypto_movers", "position_close_requests", "radar_scans", "proposal_outcomes",
                 "integrations", "signal_indicators", "core_perp_deltas", "llm_triage_cache", "llm_triage_calls", "position_partials",
-                "funding_schedule",
+                "funding_schedule", "paper_seasons",
             )}
 
 
@@ -80,10 +81,11 @@ def test_failed_migration_rolls_back(tmp_path, store):
     (tmp_path / "010_hourly_funding_boundaries.sql").write_text("SELECT 1;")
     (tmp_path / "011_phase13c_journal_telemetry.sql").write_text("SELECT 1;")
     (tmp_path / "012_phase14b_portfolio_risk.sql").write_text("SELECT 1;")
-    (tmp_path / "013_broken.sql").write_text("CREATE TABLE partial(id INT); BROKEN SQL;")
+    (tmp_path / "013_phase14d_seasons.sql").write_text("SELECT 1;")
+    (tmp_path / "014_broken.sql").write_text("CREATE TABLE partial(id INT); BROKEN SQL;")
     with pytest.raises(sqlite3.OperationalError):
         migrate(store.db, tmp_path)
-    assert store.db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (12,)
+    assert store.db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (13,)
     assert store.db.execute("SELECT name FROM sqlite_schema WHERE name='partial'").fetchone() is None
 
 

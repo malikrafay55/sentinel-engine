@@ -123,5 +123,5 @@ def test_hourly_funding_migration_keeps_existing_rows(tmp_path):
         db.execute("INSERT INTO paper_equity_ledger VALUES (5,28800001,'FUNDING',1,1,1,0,1,'f',28800000)")
     with closing(open_db(path)) as db:
         assert db.execute("SELECT id,funding_boundary_ms FROM paper_equity_ledger").fetchall() == [(5, 28800000)]
-        db.execute("INSERT INTO paper_equity_ledger VALUES (6,14400001,'FUNDING',1,1,1,0,1,'f',14400000)")
+        db.execute("INSERT INTO paper_equity_ledger VALUES (6,14400001,'FUNDING',1,1,1,0,1,'f',14400000,1)")
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []

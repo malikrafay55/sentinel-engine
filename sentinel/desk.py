@@ -4,8 +4,8 @@ import re
 from dataclasses import asdict, dataclass
 
 from .models import Quote, synthetic_quote
-from .paper import (MARGIN_MODES, PAPER_LIMIT_DEFAULTS, SOFT_LIMITS, STOP_LIQUIDATION_ERROR, account_state,
-                    desk_setting, direction_cap_message, period_loss_pct, same_direction_crypto,
+from .paper import (MARGIN_MODES, PAPER_LIMIT_DEFAULTS, SOFT_LIMITS, STOP_LIQUIDATION_ERROR,
+                    active_season, desk_account, desk_setting, direction_cap_message, period_loss_pct, same_direction_crypto,
                     position_liquidation, quote_is_fresh, records, reserved_margin, size_trade, transaction)
 from .radar_feeds import save_equity
 from .strategies.base import Idea
@@ -212,8 +212,8 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
     requested_margin = None
     if "margin_usd" in payload or leverage > 1:
         limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {}), "max_risk_pct": max_risk_pct}
-        opening = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
-        equity = account_state(db, opening[0]).equity if opening else 0.0
+        account = desk_account(db)
+        equity = account.equity if account else 0.0
         reserved = reserved_margin(db)
         if "margin_usd" in payload:
             if "risk_pct" in payload:
@@ -424,8 +424,7 @@ def modify_position(db, now, ident, payload, paper_config=None):
     if breakeven or "stop_loss" in payload:
         if sign * (touch - stop) <= 0:
             raise ValueError("Stop Loss must be on the protective side of the current price.")
-        opening = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
-        liq = position_liquidation(db, current, account_state(db, opening[0]).equity)
+        liq = position_liquidation(db, current, desk_account(db).equity)
         if liq is not None and sign * (stop - liq) <= 0:
             raise ValueError(STOP_LIQUIDATION_ERROR)
     if "take_profit" in payload and sign * (target - touch) <= 0:
@@ -487,8 +486,8 @@ def submit_manual(db, now, payload, sample, paper_config=None):
         target = number(payload, "take_profit", None, 1e-12, 1e12)
         maximum = min(limits["max_risk_pct"], 1.0)
         sizing = payload.get("sizing_mode")
-        opening = db.execute("SELECT balance_usd FROM paper_equity_ledger WHERE event_type='INIT'").fetchone()
-        equity = account_state(db, opening[0]).equity if opening else 0.0
+        account = desk_account(db)
+        equity = account.equity if account else 0.0
         reserved = reserved_margin(db)
         requested_margin = None
         risk = maximum
@@ -538,3 +537,72 @@ def submit_manual(db, now, payload, sample, paper_config=None):
               requested_margin_usd=requested_margin, risk_pct=risk, leverage=leverage, margin_mode=margin,
               stop_loss=stop, take_profit=target, trailing_stop_pct=pct)
         return dict(proposal(db, ident))
+
+
+SEASON_BALANCE = (100.0, 10_000_000.0)
+
+
+def season_view(db, ident):
+    cursor = db.execute("SELECT * FROM paper_seasons WHERE id=?", (ident,))
+    return dict(zip([column[0] for column in cursor.description], cursor.fetchone()))
+
+
+def start_new_season(db, now, payload):
+    """Archive the active paper season and start a fresh account. History is kept, never deleted."""
+    from .status import trade_stats
+
+    if type(payload) is not dict or set(payload) - {"name", "starting_balance_usd", "note"}:
+        raise ValueError("JSON object may only contain name, starting_balance_usd and note")
+    name = payload.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or any(ord(c) < 32 for c in name):
+        raise ValueError("Season name must be 1 to 80 characters")
+    name = name.strip()
+    balance = payload.get("starting_balance_usd")
+    if type(balance) not in (int, float) or not math.isfinite(balance) or not SEASON_BALANCE[0] <= balance <= SEASON_BALANCE[1]:
+        raise ValueError("Starting balance must be from $100 to $10,000,000")
+    message = note(payload)
+    with transaction(db):
+        old = active_season(db)
+        if old is None:
+            raise Conflict("This database has no paper seasons yet. Restart the engine to migrate it.")
+        if db.execute("SELECT 1 FROM paper_positions WHERE status='OPEN' LIMIT 1").fetchone():
+            raise Conflict("Close every open paper trade before starting a new season.")
+        if db.execute("SELECT 1 FROM trade_proposals WHERE status='APPROVED' LIMIT 1").fetchone():
+            raise Conflict("An approved order is still queued. Wait for it to fill or expire first.")
+        if db.execute("SELECT 1 FROM position_close_requests WHERE status='CLOSE_REQUESTED' LIMIT 1").fetchone():
+            raise Conflict("A close request is still pending. Wait for it to finish first.")
+        account = desk_account(db)
+        stats = trade_stats(db, 0, 253_402_300_799_999, old["id"])  # every trade in the season
+        drawdown = db.execute("SELECT max_drawdown_pct FROM paper_risk_state WHERE singleton=1").fetchone()
+        db.execute("""
+            UPDATE paper_seasons SET ended_ts_ms=?,ending_balance_usd=?,ending_equity_usd=?,net_pnl_usd=?,
+                max_drawdown_pct=?,trades_closed=?,win_rate_pct=?,profit_factor=? WHERE id=?
+        """, (max(now, old["started_ts_ms"]), account.balance, account.equity,
+              account.equity - old["starting_balance_usd"], drawdown[0] if drawdown else None, stats["trades"],
+              stats["win_rate_pct"] if stats["trades"] else None, stats["profit_factor"], old["id"]))
+        number = old["season_number"] + 1
+        ident = db.execute("""
+            INSERT INTO paper_seasons(season_number,name,started_ts_ms,starting_balance_usd,note)
+            VALUES (?,?,?,?,?)
+        """, (number, name, now, float(balance), message)).lastrowid
+        db.execute("""
+            INSERT INTO paper_risk_state (singleton,peak_equity_usd,halted_ts_ms,max_drawdown_pct)
+            VALUES (1,?,NULL,0) ON CONFLICT(singleton) DO UPDATE SET peak_equity_usd=excluded.peak_equity_usd,
+                halted_ts_ms=NULL,max_drawdown_pct=0
+        """, (float(balance),))
+        if has_soft_pause(db):
+            db.execute("UPDATE paper_risk_state SET soft_pause_reason=NULL,soft_pause_ts_ms=NULL WHERE singleton=1")
+        db.execute("""
+            INSERT INTO paper_equity_ledger(ts_ms,event_type,balance_usd,equity_usd,open_positions_count,
+                drawdown_pct,note,season_id) VALUES (?,'INIT',?,?,0,0,?,?)
+        """, (now, float(balance), float(balance), f"season {number} start", ident))
+        before = settings(db, now)["execution_mode"]
+        db.execute("""
+            UPDATE runtime_settings SET value_json='"MANUAL"',updated_ts_ms=?,updated_by='USER'
+            WHERE key='execution_mode'
+        """, (now,))
+        archived, active = season_view(db, old["id"]), season_view(db, ident)
+        audit(db, now, "USER", "SEASON_STARTED", "season", ident, f"Started {name}", archived_season_id=old["id"],
+              starting_balance_usd=float(balance), previous_execution_mode=before, note=message,
+              archived_net_pnl_usd=archived["net_pnl_usd"], archived_trades=archived["trades_closed"])
+    return {"archived_season": archived, "active_season": active}

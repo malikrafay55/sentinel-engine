@@ -12,15 +12,16 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 from . import charts
 from .calendar import calendar_status
-from .desk import (Conflict, audit, flatten_all, soft_pause, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
+from .desk import (Conflict, audit, flatten_all, soft_pause, start_new_season, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
                    instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
 from .integrations import (active_symbols, audit_management, credentials_for, edit_integration, get_row, legacy_env,
                            read_secrets, secrets_path, snapshot_integrations, test_connection)
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
-from .outcomes import outcome_summary
+from .outcomes import outcome_summary, simulate_calibration
 from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote
-from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, has_active_desk, margin_metrics, period_loss_pct,
+from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, active_season, has_active_desk, margin_metrics,
+                    period_loss_pct,
                     records, transaction)
 from .signal_rules import indicator_change, indicator_views, recorded_breakdown
 from .status import snapshot as paper_snapshot, trade_stats
@@ -117,17 +118,19 @@ def market_tape(db, *, include_depth=False, now=None):
     return {"crypto": crypto, "macro": macro}
 
 
-def equity_curve(db, now=None):
+def equity_curve(db, now=None, season_id=None):
     cutoff = (utc_ms() if now is None else now) - 86_400_000
+    scope = "" if season_id is None else " AND season_id=?"
+    params = () if season_id is None else (season_id,)
     # Spend the point budget on marks only. Retain every discrete event even
     # when the event count alone eventually exceeds the normal payload budget.
-    return rows(db, """
+    return rows(db, f"""
         WITH events AS MATERIALIZED (
             SELECT id,ts_ms,event_type,balance_usd,equity_usd,drawdown_pct
-            FROM paper_equity_ledger WHERE event_type<>'MARK'
+            FROM paper_equity_ledger WHERE event_type<>'MARK'{scope}
         ), mark_buckets AS (
             SELECT MAX(ts_ms) AS latest
-            FROM paper_equity_ledger WHERE event_type='MARK'
+            FROM paper_equity_ledger WHERE event_type='MARK'{scope}
             GROUP BY ts_ms>=?, ts_ms / CASE WHEN ts_ms>=? THEN 900000 ELSE 3600000 END
             ORDER BY latest DESC
             LIMIT (SELECT MAX(0,720-count(*)) FROM events)
@@ -136,12 +139,66 @@ def equity_curve(db, now=None):
             UNION ALL
             SELECT l.id,l.ts_ms,l.event_type,l.balance_usd,l.equity_usd,l.drawdown_pct
             FROM mark_buckets h JOIN paper_equity_ledger l ON l.id=(
-                SELECT MAX(id) FROM paper_equity_ledger WHERE event_type='MARK' AND ts_ms=h.latest
+                SELECT MAX(id) FROM paper_equity_ledger WHERE event_type='MARK' AND ts_ms=h.latest{scope}
             )
         )
         SELECT ts_ms,event_type,balance_usd,equity_usd,drawdown_pct
         FROM curve ORDER BY ts_ms,id
-    """, (cutoff, cutoff))
+    """, (*params, *params, cutoff, cutoff, *params))
+
+
+def trade_shape(db):
+    has_radar = bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_settings'").fetchone())
+    has_leverage = has_radar and bool(db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='proposal_outcomes'").fetchone())
+    active_desk = has_active_desk(db)
+    trade_columns = POSITION
+    if active_desk:
+        trade_columns += ",trailing_stop_pct,peak_favorable_price,realized_partial_pnl_usd"
+    if has_leverage:
+        trade_columns += ",margin_mode,leverage,margin_used_usd,liquidation_price"
+    journal = has_journal(db)
+    if journal:
+        trade_columns += (",approval_to_fill_ms,ref_to_fill_drift_bps,entry_quote_source,entry_quote_age_ms,"
+                          "journal_tags_json,journal_note")
+    if has_radar:
+        trade_columns += """, (SELECT l.equity_usd FROM paper_equity_ledger l
+            WHERE l.ts_ms=p.opened_ts_ms AND l.position_id=p.id AND l.event_type='OPEN'
+            ORDER BY l.id LIMIT 1) AS equity_at_open_usd"""
+    return has_radar, has_leverage, active_desk, journal, trade_columns
+
+
+JOURNAL_LIMIT = 500
+
+
+def journal_trades(db, scope, season_id=None):
+    """Closed trades for the Journal: the active season (default), one past season, or all time."""
+    if scope not in {"season", "all"}:
+        raise ValueError("scope must be season or all")
+    season = active_season(db)
+    if scope == "season":
+        if season_id is None:
+            season_id = season["id"] if season else None
+        elif not db.execute("SELECT 1 FROM paper_seasons WHERE id=?", (season_id,)).fetchone():
+            raise KeyError("unknown season")
+    else:
+        season_id = None
+    _, _, active_desk, journal, columns = trade_shape(db)
+    if season is not None:
+        columns += ",season_id"
+    trades = rows(db, f"""
+        SELECT {columns} FROM paper_positions p WHERE status='CLOSED'
+        {"AND season_id=?" if season_id is not None else ""}
+        ORDER BY closed_ts_ms DESC,id DESC LIMIT ?
+    """, ((season_id,) if season_id is not None else ()) + (JOURNAL_LIMIT,))
+    for trade in trades:
+        if journal:
+            trade["journal_tags"] = json.loads(trade.pop("journal_tags_json"))
+        trade["partials"] = rows(db, """
+            SELECT id,ts_ms,close_pct,qty_closed,exit_price,net_pnl_usd FROM position_partials
+            WHERE position_id=? ORDER BY ts_ms,id
+        """, (trade["id"],)) if active_desk else []
+    return {"scope": scope, "season_id": season_id, "limit": JOURNAL_LIMIT, "trades": trades}
 
 
 def portfolio_exposure(db, positions, tape):
@@ -176,8 +233,10 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
             "drawdown_pct", "max_drawdown_pct", "halted_ts_ms",
         )
     }
-    recent = trade_stats(db, now - 86_400_000 + 1, now)
-    total = trade_stats(db, 0, now)
+    season = active_season(db)
+    season_id = season["id"] if season else None
+    recent = trade_stats(db, now - 86_400_000 + 1, now, season_id)
+    total = trade_stats(db, 0, now, season_id)
     account["scorecard"] = {
         "trades_24h": recent["trades"], "trades_total": total["trades"],
         "win_rate_pct": total["win_rate_pct"], "profit_factor": total["profit_factor"],
@@ -197,23 +256,7 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     """)
     for story in news:
         story["tags"] = json.loads(story.pop("tags_json"))
-    has_radar = bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_settings'").fetchone())
-    has_leverage = has_radar and bool(db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE name='proposal_outcomes'").fetchone())
-    active_desk = has_active_desk(db)
-    trade_columns = POSITION
-    if active_desk:
-        trade_columns += ",trailing_stop_pct,peak_favorable_price,realized_partial_pnl_usd"
-    if has_leverage:
-        trade_columns += ",margin_mode,leverage,margin_used_usd,liquidation_price"
-    journal = has_journal(db)
-    if journal:
-        trade_columns += (",approval_to_fill_ms,ref_to_fill_drift_bps,entry_quote_source,entry_quote_age_ms,"
-                          "journal_tags_json,journal_note")
-    if has_radar:
-        trade_columns += """, (SELECT l.equity_usd FROM paper_equity_ledger l
-            WHERE l.ts_ms=p.opened_ts_ms AND l.position_id=p.id AND l.event_type='OPEN'
-            ORDER BY l.id LIMIT 1) AS equity_at_open_usd"""
+    has_radar, has_leverage, active_desk, journal, trade_columns = trade_shape(db)
     position_columns = trade_columns
     if has_radar:
         position_columns += """, EXISTS(SELECT 1 FROM position_close_requests r
@@ -224,12 +267,16 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
         "open_positions": rows(db, f"SELECT {position_columns} FROM paper_positions p WHERE status='OPEN' ORDER BY id"),
         "closed_positions": rows(db, f"""
             SELECT {trade_columns} FROM paper_positions p WHERE status='CLOSED'
+{" AND season_id=?" if season_id is not None else ""}
             ORDER BY closed_ts_ms DESC,id DESC LIMIT 50
-        """),
+        """, () if season_id is None else (season_id,)),
         "signals": rows(db, f"SELECT {SIGNAL} FROM signals ORDER BY ts_ms DESC,id DESC LIMIT 50"),
-        "equity_curve": equity_curve(db, now),
+        "equity_curve": equity_curve(db, now, season_id),
         "news": news, "feed_health": paper["feed_health"],
     }
+    if season is not None:
+        dashboard["active_season"] = season
+        dashboard["seasons"] = rows(db, "SELECT * FROM paper_seasons ORDER BY season_number DESC")
     for position in dashboard["open_positions"] + dashboard["closed_positions"]:
         if journal:
             position["journal_tags"] = json.loads(position.pop("journal_tags_json"))
@@ -262,7 +309,7 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
         dashboard["outcome_summary"] = outcome_summary(db)
         dashboard["calibration"] = calibration(db)
     if journal:
-        dashboard["execution_quality"] = execution_quality(db, account["starting_balance_usd"])
+        dashboard["execution_quality"] = execution_quality(db, account["starting_balance_usd"], season_id)
         dashboard["auto_readiness"] = auto_readiness(account, account["scorecard"], dashboard["feed_health"], now)
         for position in dashboard["closed_positions"]:
             position["partials"] = rows(db, """
@@ -322,6 +369,8 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
             return submit_manual(db, utc_ms(), payload, quote, limits)
         if action == "flatten":
             return flatten_all(db, utc_ms(), payload)
+        if action == "season":
+            return start_new_season(db, utc_ms(), payload)
         if action == "journal":
             with transaction(db):
                 return update_journal(db, utc_ms(), ident, payload, audit)
@@ -611,6 +660,23 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         hub.positioning_cache.set(symbol, view, 60 if view["available"] else 15)
         return no_store(view)
 
+    async def journal_endpoint(request):
+        check_loopback(request)
+        try:
+            raw = request.query.get("season_id")
+            season = None if raw in (None, "") else int(raw)
+            if season is not None and not 1 <= season < 2**63:
+                raise ValueError("invalid season_id")
+            scope = request.query.get("scope", "season")
+            result = await asyncio.to_thread(read_only, database, lambda db: journal_trades(db, scope, season))
+        except KeyError:
+            return no_store({"error": "Unknown season."}, 404)
+        except ValueError as error:
+            return no_store({"error": str(error)}, 400)
+        except sqlite3.OperationalError:
+            return no_store({"error": "Journal database temporarily unavailable."}, 503)
+        return no_store(result)
+
     async def serve_static(request):
         requested = request.match_info.get("path") or "index.html"
         parts = requested.split("/")
@@ -639,7 +705,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
 
     def action_handler(action, *, management=False):
         async def handle(request):
-            check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten"},
+            check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten",
+                                                                            "season", "simulate"},
                            require_action=True)
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(reason="application/json required")
@@ -665,6 +732,9 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                     credentials = credentials_for(row, values, env)
                     state, message = await test_connection(row, credentials, integration_config or {})
                     result = await asyncio.to_thread(save_test_result, database, row, state, message)
+                elif action == "simulate":
+                    result = await asyncio.to_thread(read_only, database, lambda db: simulate_calibration(
+                        db, payload, utc_ms()))
                 elif management:
                     key = request.match_info.get("key", ident if "id" in request.match_info else None)
                     result = await asyncio.to_thread(manage, database, action, key, payload)
@@ -678,7 +748,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                 return web.json_response({"error": str(error)}, status=400)
             except sqlite3.OperationalError:
                 return web.json_response({"error": "control database temporarily unavailable"}, status=503)
-            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual"} else 200)
+            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual", "season"} else 200)
         return handle
 
     app = web.Application(client_max_size=8192)
@@ -696,6 +766,9 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post(r"/api/positions/{id:\d+}/modify", action_handler("modify"))
     app.router.add_post(r"/api/positions/{id:\d+}/journal", action_handler("journal"))
     app.router.add_post("/api/desk/flatten-all", action_handler("flatten"))
+    app.router.add_post("/api/seasons/reset", action_handler("season"))
+    app.router.add_post("/api/calibration/simulate", action_handler("simulate"))
+    app.router.add_get("/api/journal/trades", journal_endpoint, allow_head=False)
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
     app.router.add_get("/api/candles", candles_endpoint, allow_head=False)
