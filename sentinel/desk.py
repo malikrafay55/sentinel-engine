@@ -138,7 +138,8 @@ def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_posit
         "mode": {"execution_mode", "auto_min_score", "auto_allow_gap_chase", "auto_max_daily_trades",
                  "margin_mode", "default_leverage", "daily_loss_limit_pct", "weekly_loss_limit_pct",
                  "max_same_direction_crypto", "telegram_commands_enabled", "regime_risk_scaling_enabled",
-                 "risk_off_scale_factor"},
+                 "risk_off_scale_factor", "auto_self_improve_enabled", "learning_apply_mode", "learning_cycle_trades",
+                 "graduation_target_trades"},
         "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode",
                     "order_type", *TP1_FIELDS}, "reject": {"note"}, "close": {"close_pct", "note"},
         "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note", *TP1_FIELDS},
@@ -157,7 +158,8 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
         margin_inputs(payload, before, key="default_leverage")
         if not isinstance(mode, str) or mode not in MODES:
             raise ValueError("invalid execution_mode")
-        for key, maximum in (("auto_min_score", 100), ("auto_max_daily_trades", 5)):
+        auto_cap = 15 if "auto_self_improve_enabled" in before else 5
+        for key, maximum in (("auto_min_score", 100), ("auto_max_daily_trades", auto_cap)):
             if key in payload and (type(payload[key]) is not int or not 0 <= payload[key] <= maximum):
                 raise ValueError(f"{key} must be an integer from 0 to {maximum}")
         if "auto_allow_gap_chase" in payload and type(payload["auto_allow_gap_chase"]) is not bool:
@@ -172,6 +174,13 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
             raise ValueError("regime_risk_scaling_enabled must be true or false")
         if "risk_off_scale_factor" in payload:
             number(payload, "risk_off_scale_factor", None, .25, 1.0)
+        if "auto_self_improve_enabled" in payload and type(payload["auto_self_improve_enabled"]) is not bool:
+            raise ValueError("auto_self_improve_enabled must be true or false")
+        if "learning_apply_mode" in payload and payload["learning_apply_mode"] not in ("ADVISORY", "AUTO_APPLY"):
+            raise ValueError("learning_apply_mode must be ADVISORY or AUTO_APPLY")
+        for key, low, high in (("learning_cycle_trades", 10, 50), ("graduation_target_trades", 150, 500)):
+            if key in payload and (type(payload[key]) is not int or not low <= payload[key] <= high):
+                raise ValueError(f"{key} must be a whole number from {low} to {high}")
         if "max_same_direction_crypto" in payload and (
                 type(payload["max_same_direction_crypto"]) is not int or not 1 <= payload["max_same_direction_crypto"] <= 3):
             raise ValueError("max_same_direction_crypto must be an integer from 1 to 3")

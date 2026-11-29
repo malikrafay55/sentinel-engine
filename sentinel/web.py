@@ -20,6 +20,7 @@ from .integrations import (active_symbols, audit_management, credentials_for, ed
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .market_intel import cached_market_intel
+from .learner import learning_view
 from .watchdog import database_path, sampled_storage_stats, watchdog_view
 from .orders import cancel_order, is_conditional, order_rows, place_conditional
 from .outcomes import outcome_summary, simulate_calibration
@@ -380,6 +381,9 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     alerts = alert_rows(db)
     if alerts is not None:
         dashboard["price_alerts"] = alerts
+    learning = learning_view(db, now)
+    if learning is not None:
+        dashboard["learning"] = learning
     view = watchdog_view(db)
     if view is not None:
         dashboard["watchdog"] = view
@@ -467,6 +471,18 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
             return start_new_season(db, utc_ms(), payload)
         if action == "alert":
             return create_alert(db, utc_ms(), payload)
+        if action in {"learning_run", "revision_activate", "revision_reject", "bucket_reset"}:
+            from .learner import activate_revision, reject_revision, reset_bucket, run_learning_cycle
+
+            if payload != {}:
+                raise ValueError("Expected an empty request.")
+            if action == "learning_run":
+                return run_learning_cycle(db, utc_ms(), force=True) or {"status": "UNAVAILABLE"}
+            if action == "revision_activate":
+                return activate_revision(db, ident, utc_ms())
+            if action == "revision_reject":
+                return reject_revision(db, ident, utc_ms())
+            return reset_bucket(db, utc_ms(), ident)
         if action == "order_cancel":
             if payload != {}:
                 raise ValueError("Expected an empty request.")
@@ -844,7 +860,9 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
             check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten",
                                                                             "season", "simulate", "alert",
                                                                             "alert_cancel", "conditional",
-                                                                            "order_cancel"},
+                                                                            "order_cancel", "learning_run",
+                                                                            "revision_activate", "revision_reject",
+                                                                            "bucket_reset"},
                            require_action=True)
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(reason="application/json required")
@@ -854,6 +872,10 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                 ident = int(raw_id)
                 if not 0 <= ident < 2**63:
                     raise ValueError("invalid id")
+                if action == "bucket_reset":
+                    ident = request.match_info["key"]
+                    if not 3 <= len(ident) <= 120:
+                        raise ValueError("invalid setup bucket")
                 if action == "close" and isinstance(payload, dict) and "close_pct" in payload:
                     check_loopback(request, require_origin=True, require_action=True)
                 if action == "conditional" and not is_conditional(payload):
@@ -924,6 +946,10 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post("/api/seasons/reset", action_handler("season"))
     app.router.add_post("/api/alerts", action_handler("alert"))
     app.router.add_post("/api/orders/conditional", action_handler("conditional"))
+    app.router.add_post("/api/learning/run", action_handler("learning_run"))
+    app.router.add_post(r"/api/learning/revisions/{id:\d+}/activate", action_handler("revision_activate"))
+    app.router.add_post(r"/api/learning/revisions/{id:\d+}/reject", action_handler("revision_reject"))
+    app.router.add_post("/api/learning/buckets/{key}/reset", action_handler("bucket_reset"))
     app.router.add_post(r"/api/orders/{id:\d+}/cancel", action_handler("order_cancel"))
     app.router.add_post(r"/api/alerts/{id:\d+}/cancel", action_handler("alert_cancel"))
     app.router.add_post("/api/calibration/simulate", action_handler("simulate"))

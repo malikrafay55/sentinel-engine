@@ -34,11 +34,11 @@ def test_v5_rows_preserved(tmp_path):
         tables = ("audit_log", "radar_scans", "runtime_settings", "trade_proposals", "paper_positions")
         before = {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in tables}
     with closing(open_db(path)) as db:
-        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (18,)
+        assert db.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (19,)
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         added = {"daily_loss_limit_pct", "weekly_loss_limit_pct", "max_same_direction_crypto", "telegram_commands_enabled",
-                 "regime_risk_scaling_enabled", "risk_off_scale_factor"}
+                 "regime_risk_scaling_enabled", "risk_off_scale_factor", "auto_self_improve_enabled", "learning_apply_mode", "learning_cycle_trades", "graduation_target_trades"}
         for table, expected in before.items():
             rows = db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
             if table == "runtime_settings":

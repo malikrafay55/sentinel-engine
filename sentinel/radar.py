@@ -24,6 +24,7 @@ from .radar_feeds import (CORE, DEFAULT_MOVER_EXCLUSIONS, FEED_ERRORS, fetch_equ
 from .sec import Directory, FILINGS, filing_entry, filing_index_items, ticker_directory
 from .journal import fill_telemetry, has_journal, record_fill_telemetry
 from .market_intel import regime_risk
+from .learner import bucket_key, bucket_rule, check_policy_rollback, run_learning_cycle
 from .telemetry import evaluate_post_exit, missing_post_exit_perps
 from .orders import approval_tp1, resolve_proposal
 from .signal_rules import TECHNICAL_KEYS, default_rules, indicators, score_breakdown
@@ -210,12 +211,24 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
             audit(db, now, "SYSTEM", "PROPOSAL_EXPIRED", "proposal", previous, message,
                   reason="OPPOSITE_SETUP", replacement_direction=direction)
         config = settings(db, now)
+        asset = "crypto" if moves else "commodity" if symbol in {"GLD", "USO"} else "equity"
+        guard = None
+        if config["execution_mode"] == "AUTO":
+            # Learned setup memory: suppressed setups stay pending (shadow tracked); weak ones probe at half size.
+            guard = bucket_rule(db, bucket_key(trigger, asset, direction, regime["macro_state"] if regime else None), now)
+            if guard and guard["action"] == "PROBE_HALF":
+                risk_pct = round(max(.1, risk_pct * guard["size_multiplier"]), 2)
+                reason += f". Learned setup guard: half size while {guard['bucket_key']} proves itself"
+            elif guard and guard["action"] == "SUPPRESSED" and (guard["suppress_until_ts_ms"] or 0) > now:
+                reason += f". Auto-skipped by learned bucket guard ({guard['bucket_key']})"
+            else:
+                guard = None
         approval = (config["execution_mode"] == "AUTO" and score >= config["auto_min_score"]
+                    and not (guard and guard["action"] == "SUPPRESSED")
                     and not (event and event_rule["params"]["block_auto"])
                     and (not gap_warning or config["auto_allow_gap_chase"])
                     and auto_count(db, now) < config["auto_max_daily_trades"])
         status = "APPROVED" if approval else "PENDING"
-        asset = "crypto" if moves else "commodity" if symbol in {"GLD", "USO"} else "equity"
         ident = db.execute("""
             INSERT INTO trade_proposals(created_ts_ms,expires_ts_ms,status,execution_origin,
             asset_class,symbol,venue,market_type,direction,trigger_type,
@@ -242,7 +255,8 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
               event_risk_warning=bool(event), sec_item_codes=[item["code"] for item in sec_items],
               components={**components, "macro": macro, "catalyst": catalyst_score},
               stop_width=width, stop_width_source=width_source, indicator_breakdown=breakdown,
-              suggested_risk_pct=risk_pct, regime_sizing=playbook_note)
+              suggested_risk_pct=risk_pct, regime_sizing=playbook_note,
+              learned_guard=guard and {"bucket_key": guard["bucket_key"], "action": guard["action"]})
         if approval:
             audit(db, now, "SYSTEM", "PROPOSAL_APPROVED", "proposal", ident, "Automatic paper approval")
     return ident, status, score, gap_warning
@@ -274,6 +288,8 @@ class Radar:
         self.equity_limit = asyncio.Semaphore(5)
         self.mover_ranges = {}
         self.has_orders = has_orders(self.db)
+        if sender is not None:
+            self.paper.notify = sender.offer
 
     def watchlist(self):
         return active_symbols(self.db, "equity_watchlist", CORE)
@@ -1001,11 +1017,27 @@ class Radar:
                                   f"{alert['condition'].lower()} ${alert['target_price']:,.2f} (now ${price:,.2f}){note}")
         return fired
 
+    def learning_tick(self, now):
+        """At most hourly: a bounded learning cycle when self-improvement is on and enough trades have closed."""
+        try:
+            result = run_learning_cycle(self.db, now)
+        except Exception:
+            LOG.warning("learning cycle skipped after an internal error", exc_info=True)
+            return None
+        if result and result["status"] in ("PROPOSED", "ACTIVATED") and self.sender is not None:
+            verb = "activated" if result["status"] == "ACTIVATED" else "proposed for your review"
+            self.sender.offer(f"<b>Sentinel learning</b>\nNew policy {verb}.\n{html.escape(result['summary'][:600], quote=False)}")
+        return result
+
     async def run(self):
         next_scan = 0
         next_alerts = 0
+        next_learning = 0
         while True:
             now = utc_ms()
+            if now >= next_learning:
+                self.learning_tick(now)
+                next_learning = now + 3_600_000
             if now >= next_scan:
                 self.scans(now)
                 next_scan = now + 30_000

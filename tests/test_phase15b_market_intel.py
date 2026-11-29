@@ -31,7 +31,7 @@ def test_migration_016_keeps_settings_and_adds_funding_table(tmp_path):
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         after = db.execute("SELECT * FROM runtime_settings ORDER BY key").fetchall()
-        assert [row for row in after if row[0] not in {"regime_risk_scaling_enabled", "risk_off_scale_factor"}] == before
+        assert [row for row in after if row[0] not in {"regime_risk_scaling_enabled", "risk_off_scale_factor", "auto_self_improve_enabled", "learning_apply_mode", "learning_cycle_trades", "graduation_target_trades"}] == before
         assert dict(db.execute("SELECT key,value_json FROM runtime_settings WHERE key IN "
                                "('regime_risk_scaling_enabled','risk_off_scale_factor')").fetchall()) == {
             "regime_risk_scaling_enabled": "true", "risk_off_scale_factor": "0.5"}

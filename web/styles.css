@@ -507,3 +507,9 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .palette-empty { padding:14px 12px; }
 .palette-hint { padding:8px 18px 12px; margin:0; border-top:1px solid #1D1D22; }
 .chart-tip:has(span:nth-of-type(3)) { border-radius:12px; max-width:calc(100% - 8px); flex-wrap:wrap; }
+
+/* Phase 16B self-improving auto */
+.learning-form { display:flex; flex-wrap:wrap; gap:12px 28px; align-items:flex-end; margin:10px 0; }
+.learning-form .form-row { margin:0; }
+.learning-form .actions { flex-basis:100%; }
+#revision-body td:nth-child(4), #bucket-body td:nth-child(5) { white-space:normal; min-width:260px; font-size:12px; line-height:1.4; }
