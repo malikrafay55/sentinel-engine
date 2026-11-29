@@ -199,3 +199,114 @@ def weekly_review(db, now, days=7, paper_config=None):
         lines += ["", f"Partial closes in window: {partials}."]
     lines += ["", f"Generated {stamp(now)}.", ""]
     return "\n".join(lines)
+
+
+# Proving-ground dossier -----------------------------------------------------------------------------------------
+def proving_ground(db, now, paper_config=None):
+    """Everything needed to judge the paper proving run, as one read-only dict."""
+    from .attribution import compute_attribution
+    from .graduation import evaluate_graduation
+    from .journal import execution_quality
+
+    season = active_season(db)
+    if season is None:
+        raise ValueError("This database has no paper seasons yet.")
+    graduation = evaluate_graduation(db, now)
+    attribution = compute_attribution(db, season_id=season["id"])
+    learning = {"revisions": [], "rollbacks": [], "buckets": []}
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='policy_revisions'").fetchone():
+        for row in records(db, "SELECT * FROM policy_revisions ORDER BY version_number"):
+            item = dict(row)
+            for key in ("params_json", "diff_json", "validation_json"):
+                item[key[:-5]] = json.loads(item.pop(key))
+            learning["revisions"].append(item)
+        learning["rollbacks"] = [dict(row) for row in records(db, """
+            SELECT ts_ms,summary,details_json FROM audit_log WHERE event_type='POLICY_ROLLED_BACK' ORDER BY ts_ms,id
+        """)]
+        learning["buckets"] = [dict(row) for row in records(db, "SELECT * FROM setup_bucket_rules ORDER BY bucket_key")]
+    totals = db.execute("""
+        SELECT TOTAL(gross_pnl_usd),TOTAL(fees_usd),TOTAL(funding_usd),TOTAL(net_pnl_usd),count(*) FROM paper_positions
+        WHERE status='CLOSED' AND season_id=?
+    """, (season["id"],)).fetchone()
+    gross, fees, funding, net, count = totals
+    execution = {**execution_quality(db, season["starting_balance_usd"], season["id"]),
+                 "closed_trades": count, "gross_pnl_usd": gross, "fees_usd": fees, "funding_received_usd": funding,
+                 "net_pnl_usd": net, "cost_drag_pct_of_gross": 100 * (fees - funding) / gross if gross > 0 else None}
+    return {"generated_ts_ms": now, "season": season, "graduation": graduation, "attribution": attribution,
+            "learning": learning, "execution": execution,
+            "note": "Paper trading only. Every figure comes from the local Sentinel database."}
+
+
+def _status_text(status):
+    return {"READY_FOR_LIVE_REVIEW": "Ready for live review", "PROVING_IN_PROGRESS": "Proving in progress",
+            "FAILED_CRITERIA": "Failed criteria"}.get(status, status)
+
+
+def proving_ground_markdown(dossier):
+    season, grad, attribution, learning, execution = (dossier[key] for key in
+                                                       ("season", "graduation", "attribution", "learning", "execution"))
+    lines = [f"# Sentinel Proving-Ground Dossier: {season['name']}", "",
+             f"Generated {stamp(dossier['generated_ts_ms'])}. {dossier['note']}", "",
+             "## 1. Live-capital graduation verdict", "",
+             f"**{_status_text(grad['status'])}**: {grad['passed_count']} of 8 gates passed, "
+             f"{grad['trades']} of {grad['target_trades']} trades ({grad['progress_pct']:.0f}%).", ""]
+    lines += table(["Gate", "Result", "Current", "Target", "Detail"],
+                   [[g["label"], "Pass" if g["passed"] else "Not yet", g["current_text"], g["target_text"], g["detail"]]
+                    for g in grad["gates"]])
+    lines += ["", "Quartile consistency:", ""]
+    if grad["quartiles"]:
+        lines += table(["Quarter", "Trades", "Net P&L", "Avg R", "Profitable"],
+                       [[q["quartile"], f"#{q['first_trade']}–#{q['last_trade']}", usd(q["net_pnl_usd"], True),
+                         "n/a" if q["avg_net_r"] is None else f"{q['avg_net_r']:+.2f}R", "Yes" if q["profitable"] else "No"]
+                        for q in grad["quartiles"]])
+    else:
+        lines.append("Needs at least 20 closed trades.")
+    lines += ["", "## 2. Factor attribution", ""]
+    if attribution and attribution["overall"]["trades"]:
+        lines += ["What helped:", ""] + [f"- {item['sentence']}" for item in attribution["top_helped"]] + [""]
+        lines += ["What hurt:", ""] + [f"- {item['sentence']}" for item in attribution["top_hurt"]] + [""]
+        diag = attribution["diagnostics"]
+        lines += [f"Stop-outs followed by a reversal within 4h: {pct(diag['stop_hunt_rate_pct'], digits=1)} of "
+                  f"{diag['stop_outs_evaluated']} evaluated. Average exit efficiency: {pct(diag['avg_exit_efficiency_pct'], digits=1)}.", ""]
+        for dimension in attribution["factors"].values():
+            lines += [f"### {dimension['label']}", ""]
+            lines += table(["Bucket", "Trades", "Win rate", "Avg R", "Edge lift", "MFE / MAE", "Confidence"],
+                           [[b["bucket"], b["trades"], pct(b["win_rate_pct"], digits=0), f"{b['avg_net_r']:+.2f}R",
+                             f"{b['edge_lift_r']:+.2f}R", f"{b['avg_mfe_r']:+.2f} / {b['avg_mae_r']:+.2f}R", b["confidence"].title()]
+                            for b in dimension["buckets"]] or [["No trades", "", "", "", "", "", ""]])
+            lines.append("")
+    else:
+        lines += ["No closed trades with telemetry yet.", ""]
+    lines += ["## 3. Self-learning audit trail", ""]
+    if learning["revisions"]:
+        lines += table(["Version", "Source", "Status", "Changes", "Holdout (current vs candidate)", "Summary"],
+                       [[f"v{r['version_number']}", r["origin"].title(), r["status"].replace("_", " ").title(),
+                         json.dumps(r["diff"], sort_keys=True)[:300],
+                         _holdout(r["validation"]), r["summary"]] for r in learning["revisions"]])
+    else:
+        lines.append("Learning has not recorded a policy yet.")
+    if learning["rollbacks"]:
+        lines += ["", "Rollbacks:", ""] + [f"- {stamp(r['ts_ms'])}: {r['summary']}" for r in learning["rollbacks"]]
+    lines += ["", "Active setup memory:", ""]
+    lines += table(["Setup", "Action", "Shrunk R", "Executed / shadow", "Reason"],
+                   [[b["bucket_key"], b["action"], f"{b['shrunk_avg_r']:+.2f}R", f"{b['sample_executed']} / {b['sample_shadow']}",
+                     b["reason"]] for b in learning["buckets"]]) if learning["buckets"] else ["No learned setups."]
+    fill = execution.get("avg_approval_to_fill_ms")
+    lines += ["", "## 4. Execution quality and cost drag", ""]
+    lines += table(["Measure", "Value"], [
+        ["Closed trades", execution["closed_trades"]], ["Gross P&L", usd(execution["gross_pnl_usd"], True)],
+        ["Fees", usd(execution["fees_usd"])], ["Funding received", usd(execution["funding_received_usd"], True)],
+        ["Net P&L", usd(execution["net_pnl_usd"], True)],
+        ["Costs as % of gross profit", pct(execution["cost_drag_pct_of_gross"], digits=1)],
+        ["Avg approval to fill", "n/a" if fill is None else f"{fill / 1000:.1f} s"],
+        ["Avg entry drift", "n/a" if execution.get("avg_drift_bps") is None else f"{execution['avg_drift_bps']:+.1f} bps"],
+    ])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _holdout(validation):
+    current, candidate = validation.get("current_holdout"), validation.get("candidate_holdout")
+    if not current or not candidate or current.get("avg_net_r") is None or candidate.get("avg_net_r") is None:
+        return "n/a"
+    return f"{current['avg_net_r']:+.2f}R vs {candidate['avg_net_r']:+.2f}R over {candidate['trades']} trades"

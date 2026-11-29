@@ -20,6 +20,7 @@ from .integrations import (active_symbols, audit_management, credentials_for, ed
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .market_intel import cached_market_intel
+from .graduation import evaluate_graduation
 from .learner import learning_view
 from .watchdog import database_path, sampled_storage_stats, watchdog_view
 from .orders import cancel_order, is_conditional, order_rows, place_conditional
@@ -384,6 +385,7 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     learning = learning_view(db, now)
     if learning is not None:
         dashboard["learning"] = learning
+        dashboard["graduation"] = evaluate_graduation(db, now)
     view = watchdog_view(db)
     if view is not None:
         dashboard["watchdog"] = view
@@ -812,6 +814,27 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
             return no_store({"error": "Analytics database temporarily unavailable."}, 503)
         return no_store(result)
 
+    async def proving_ground_endpoint(request):
+        check_loopback(request)
+        from .review_pack import proving_ground, proving_ground_markdown
+
+        fmt = request.query.get("format", "md")
+        if fmt not in {"md", "json"}:
+            return no_store({"error": "format must be md or json"}, 400)
+        try:
+            dossier = await asyncio.to_thread(read_only, database, lambda db: proving_ground(db, utc_ms(), paper_config))
+        except ValueError as error:
+            return no_store({"error": str(error)}, 400)
+        except sqlite3.OperationalError:
+            return no_store({"error": "Dossier database temporarily unavailable."}, 503)
+        name = f"sentinel-proving-ground-season{dossier['season']['season_number']}.{fmt}"
+        headers = {"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{name}"'}
+        if fmt == "json":
+            return web.Response(text=json.dumps(dossier, allow_nan=False, default=str), content_type="application/json",
+                                charset="utf-8", headers=headers)
+        return web.Response(text=proving_ground_markdown(dossier), content_type="text/markdown", charset="utf-8",
+                            headers=headers)
+
     async def journal_endpoint(request):
         check_loopback(request)
         try:
@@ -955,6 +978,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post("/api/calibration/simulate", action_handler("simulate"))
     app.router.add_get("/api/journal/trades", journal_endpoint, allow_head=False)
     app.router.add_get("/api/analytics/attribution", attribution_endpoint, allow_head=False)
+    app.router.add_get("/api/export/proving-ground", proving_ground_endpoint, allow_head=False)
     app.router.add_get("/api/export/weekly-review", weekly_review_endpoint, allow_head=False)
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)

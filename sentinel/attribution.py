@@ -9,6 +9,7 @@ DIMENSION_LABELS = {"trigger_type": "Signal type", "score_bucket": "Score", "mac
                     "vol_state_entry": "Volatility at entry", "utc_session": "Session", "funding_crowding": "Funding crowding",
                     "entry_drift_bucket": "Entry drift", "stop_width_bucket": "Stop width", "leverage_bucket": "Leverage"}
 CROWDED_8H = 0.0005
+MIN_LIFT_R = 0.05  # Smaller differences are noise, not drivers.
 
 
 def score_bucket(score):
@@ -115,7 +116,7 @@ def compute_attribution(db, *, season_id=None, min_bucket_n=5):
         for bucket, members in sorted(groups.items(), key=lambda pair: str(pair[0])):
             item = {"bucket": bucket, **stats(members, overall_avg)}
             items.append(item)
-            if item["trades"] >= min_bucket_n and item["edge_lift_r"] is not None and item["edge_lift_r"] != 0:
+            if item["trades"] >= min_bucket_n and item["edge_lift_r"] is not None and abs(item["edge_lift_r"]) >= MIN_LIFT_R:
                 ranked.append((dimension, bucket, item))
         result["factors"][dimension] = {"label": DIMENSION_LABELS[dimension], "buckets": items}
 
