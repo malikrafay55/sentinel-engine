@@ -63,7 +63,8 @@ def test_migration_preserves_v3_positions_and_ledger(tmp_path):
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert settings(db, now) == {"execution_mode":"MANUAL", "auto_min_score":75,
             "auto_allow_gap_chase":False, "auto_max_daily_trades":5, "auto_trades_today":0,
-            "margin_mode":"CROSS", "default_leverage":1}
+            "margin_mode":"CROSS", "default_leverage":1, "daily_loss_limit_pct":3.0,
+            "weekly_loss_limit_pct":6.0, "max_same_direction_crypto":2}
         control(db, now, "mode", 0, {"execution_mode":"PAUSED"})
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             db.execute("DELETE FROM audit_log")

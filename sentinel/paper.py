@@ -78,6 +78,56 @@ def execution_paused(db):
     return bool(row) and row[0] == "PAUSED"
 
 
+DAY_MS = 86_400_000
+SOFT_LIMITS = (("DAILY_LOSS_LIMIT", "daily_loss_limit_pct", "daily_loss_pct", "day_start_ms"),
+               ("WEEKLY_LOSS_LIMIT", "weekly_loss_limit_pct", "weekly_loss_pct", "week_start_ms"))
+
+
+def desk_setting(db, key):
+    # Replay databases have no desk settings, so desk-only guards stay off there.
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_settings'").fetchone():
+        return None
+    row = db.execute("SELECT json_extract(value_json,'$') FROM runtime_settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def period_starts(now):
+    day = now - now % DAY_MS
+    # 1970-01-01 was a Thursday; shift so weeks start Monday 00:00 UTC.
+    return day, day - ((day // DAY_MS + 3) % 7) * DAY_MS
+
+
+def baseline_equity(db, boundary):
+    row = db.execute("""
+        SELECT equity_usd FROM paper_equity_ledger WHERE ts_ms<=? ORDER BY ts_ms DESC,id DESC LIMIT 1
+    """, (boundary,)).fetchone() or db.execute("""
+        SELECT equity_usd FROM paper_equity_ledger WHERE ts_ms>? ORDER BY ts_ms,id LIMIT 1
+    """, (boundary,)).fetchone()
+    return row[0] if row and row[0] > 0 else None
+
+
+def period_loss_pct(db, now, current_equity):
+    day, week = period_starts(now)
+    out = {"day_start_ms": day, "week_start_ms": week}
+    for key, boundary in (("daily", day), ("weekly", week)):
+        base = baseline_equity(db, boundary)
+        out[f"{key}_base_equity_usd"] = base
+        out[f"{key}_loss_pct"] = None if base is None else max(0.0, (base - current_equity) / base * 100)
+    return out
+
+
+def same_direction_crypto(db, direction):
+    return db.execute("""
+        SELECT count(*) FROM paper_positions WHERE status='OPEN' AND market_type IN ('spot','perp') AND direction=?
+    """, (direction,)).fetchone()[0]
+
+
+def direction_cap_message(count, direction, limit):
+    noun = "trade" if count == 1 else "trades"
+    return (f"You already have {count} open {direction} crypto {noun} (limit: {limit}). "
+            "Close one or raise the limit in Settings.")
+
+
 def reserved_margin(db, excluding=None):
     return db.execute("""
         SELECT COALESCE(SUM(margin_used_usd + fees_usd),0)
@@ -157,6 +207,10 @@ def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage
 
 
 class Paper:
+    # Desk-only guards (the same-direction crypto cap) stay out of historical replays, whose
+    # databases carry the same migrated runtime_settings table but must reproduce frozen results.
+    DESK_GUARDS = True
+
     def __init__(self, store, config, now):
         self.store = store
         self.db = store.db
@@ -254,6 +308,10 @@ class Paper:
         """, (quote.symbol,)).fetchone()
         if existing:
             return None, "SYMBOL_ALREADY_OPEN"
+        cap = (desk_setting(self.db, "max_same_direction_crypto")
+               if self.DESK_GUARDS and quote.market_type in {"spot", "perp"} else None)
+        if cap is not None and same_direction_crypto(self.db, idea.direction) >= cap:
+            return None, "MAX_SAME_DIRECTION_CRYPTO"
         return size_trade(quote, idea, account.equity, self.config, self.reserved_margin(),
                           risk_pct=risk_pct, leverage=leverage, margin_mode=margin_mode,
                           target_margin_usd=target_margin_usd)

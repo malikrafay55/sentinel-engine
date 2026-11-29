@@ -24,11 +24,12 @@ SCHEMA = {
     "signals", "equity_curve", "news", "feed_health",
     "settings", "equity_tape", "crypto_movers", "proposals", "audit_log", "paper_limits",
     "outcome_summary", "last_scan", "proposal_mover_quotes", "integrations", "indicators", "macro_calendar",
-    "calibration", "execution_quality", "auto_readiness",
+    "calibration", "execution_quality", "auto_readiness", "portfolio_exposure",
 }
 ACCOUNT = {
     "starting_balance_usd", "balance_usd", "equity_usd", "peak_equity_usd", "drawdown_pct",
     "max_drawdown_pct", "halted_ts_ms", "scorecard", "maintenance_margin_usd", "margin_ratio_pct",
+    "daily_loss_pct", "weekly_loss_pct", "soft_pause_reason", "soft_pause_ts_ms",
 }
 SCORE = {"trades_24h", "trades_total", "win_rate_pct", "profit_factor", "net_pnl_24h_usd", "net_pnl_total_usd"}
 
@@ -317,7 +318,7 @@ def test_legacy_v3_snapshot_keeps_phase4a_contract(tmp_path):
         assert set(payload) == SCHEMA - {
             "settings", "equity_tape", "crypto_movers", "proposals", "audit_log", "paper_limits",
     "outcome_summary", "last_scan", "proposal_mover_quotes", "integrations", "indicators", "macro_calendar",
-            "calibration", "execution_quality", "auto_readiness",
+            "calibration", "execution_quality", "auto_readiness", "portfolio_exposure",
         }
 
 

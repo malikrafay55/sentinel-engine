@@ -4,7 +4,8 @@ import re
 from dataclasses import asdict, dataclass
 
 from .models import Quote, synthetic_quote
-from .paper import (MARGIN_MODES, PAPER_LIMIT_DEFAULTS, STOP_LIQUIDATION_ERROR, account_state,
+from .paper import (MARGIN_MODES, PAPER_LIMIT_DEFAULTS, SOFT_LIMITS, STOP_LIQUIDATION_ERROR, account_state,
+                    desk_setting, direction_cap_message, period_loss_pct, same_direction_crypto,
                     position_liquidation, quote_is_fresh, records, reserved_margin, size_trade, transaction)
 from .radar_feeds import save_equity
 from .strategies.base import Idea
@@ -109,7 +110,8 @@ def approval_perp_quote(db, row, now, max_age):
 def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_positions=3, paper_config=None):
     allowed = {
         "mode": {"execution_mode", "auto_min_score", "auto_allow_gap_chase", "auto_max_daily_trades",
-                 "margin_mode", "default_leverage"},
+                 "margin_mode", "default_leverage", "daily_loss_limit_pct", "weekly_loss_limit_pct",
+                 "max_same_direction_crypto"},
         "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode"}, "reject": {"note"}, "close": {"close_pct", "note"},
         "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note"},
     }
@@ -132,9 +134,24 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
                 raise ValueError(f"{key} must be an integer from 0 to {maximum}")
         if "auto_allow_gap_chase" in payload and type(payload["auto_allow_gap_chase"]) is not bool:
             raise ValueError("auto_allow_gap_chase must be boolean")
+        for key, maximum in (("daily_loss_limit_pct", 25), ("weekly_loss_limit_pct", 50)):
+            if key in payload and (type(payload[key]) not in (int, float) or not math.isfinite(payload[key])
+                                   or not 0 <= payload[key] <= maximum):
+                raise ValueError(f"{key} must be a number from 0 to {maximum}")
+        if "max_same_direction_crypto" in payload and (
+                type(payload["max_same_direction_crypto"]) is not int or not 1 <= payload["max_same_direction_crypto"] <= 3):
+            raise ValueError("max_same_direction_crypto must be an integer from 1 to 3")
         db.executemany("""
             UPDATE runtime_settings SET value_json=?,updated_ts_ms=?,updated_by='USER' WHERE key=?
         """, ((json.dumps(value), now, key) for key, value in payload.items()))
+        if before["execution_mode"] == "PAUSED" and mode != "PAUSED":
+            cleared = db.execute("""
+                UPDATE paper_risk_state SET soft_pause_reason=NULL,soft_pause_ts_ms=NULL
+                WHERE singleton=1 AND soft_pause_reason IS NOT NULL RETURNING soft_pause_reason
+            """).fetchone() if has_soft_pause(db) else None
+            if cleared:
+                audit(db, now, "USER", "SOFT_PAUSE_CLEARED", "settings", None,
+                      f"Operator resumed {mode} after {cleared[0]}", reason=cleared[0], execution_mode=mode)
         after = settings(db, now)
         audit(db, now, "USER", "SETTINGS_CHANGED", "settings", None, f"{before['execution_mode']} → {mode}" if before["execution_mode"] != mode else "Paper settings updated",
               before=before, after=after)
@@ -175,7 +192,8 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
         if leverage != 1:
             raise ValueError("only perpetual paper trades support leverage above 1x")
         margin = "CROSS"
-    guard_entry(db, current["execution_mode"], row["symbol"], max_open_positions)
+    guard_entry(db, current["execution_mode"], row["symbol"], max_open_positions,
+                market=row["market_type"], direction=row["direction"])
     if row["market_type"] == "equity_sim":
         latest = db.execute("""
             SELECT market_state FROM equity_quotes WHERE symbol=?
@@ -224,7 +242,81 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
     return dict(proposal(db, ident))
 
 
-def guard_entry(db, mode, symbol, max_open_positions):
+def has_soft_pause(db):
+    return any(row[1] == "soft_pause_reason" for row in db.execute("PRAGMA table_info(paper_risk_state)"))
+
+
+def soft_pause(db):
+    if not has_soft_pause(db):
+        return None, None
+    row = db.execute("SELECT soft_pause_reason,soft_pause_ts_ms FROM paper_risk_state WHERE singleton=1").fetchone()
+    return tuple(row) if row else (None, None)
+
+
+def apply_soft_breakers(db, now, equity):
+    """Pause new entries when today's or this week's loss reaches its limit. Exits keep running.
+
+    Each limit trips at most once per period, so an operator who resumes keeps control until the next
+    UTC day (or Monday for the weekly limit).
+    """
+    if not has_soft_pause(db) or desk_setting(db, "execution_mode") == "PAUSED":
+        return None
+    losses = period_loss_pct(db, now, equity)
+    for reason, key, loss_key, start_key in SOFT_LIMITS:
+        limit, loss = desk_setting(db, key), losses[loss_key]
+        if not limit or loss is None or loss < limit:
+            continue
+        if db.execute("""
+            SELECT 1 FROM audit_log WHERE event_type='SOFT_BREAKER_TRIPPED' AND ts_ms>=?
+              AND json_extract(details_json,'$.reason')=?
+        """, (losses[start_key], reason)).fetchone():
+            continue
+        db.execute("""
+            UPDATE runtime_settings SET value_json='"PAUSED"',updated_ts_ms=?,updated_by='SYSTEM'
+            WHERE key='execution_mode'
+        """, (now,))
+        db.execute("UPDATE paper_risk_state SET soft_pause_reason=?,soft_pause_ts_ms=? WHERE singleton=1",
+                   (reason, now))
+        period = "daily" if reason == "DAILY_LOSS_LIMIT" else "weekly"
+        audit(db, now, "SYSTEM", "SOFT_BREAKER_TRIPPED", "settings", None,
+              f"Paused after a {loss:.2f}% {period} loss (limit {limit:g}%)", reason=reason, loss_pct=loss,
+              limit_pct=limit, baseline_equity_usd=losses[f"{period}_base_equity_usd"], equity_usd=equity)
+        return reason
+    return None
+
+
+def flatten_all(db, now, payload):
+    if type(payload) is not dict or set(payload) - {"note"}:
+        raise ValueError("JSON object may only contain note")
+    message = note(payload)
+    with transaction(db):
+        db.execute("""
+            UPDATE runtime_settings SET value_json='"PAUSED"',updated_ts_ms=?,updated_by='USER'
+            WHERE key='execution_mode'
+        """, (now,))
+        db.execute("UPDATE paper_risk_state SET soft_pause_reason='FLATTEN_ALL',soft_pause_ts_ms=? WHERE singleton=1",
+                   (now,))
+        queued, already = [], 0
+        for ident, pending in db.execute("""
+            SELECT p.id, EXISTS(SELECT 1 FROM position_close_requests r
+                                WHERE r.position_id=p.id AND r.status='CLOSE_REQUESTED')
+            FROM paper_positions p WHERE p.status='OPEN' ORDER BY p.id
+        """).fetchall():
+            if pending:
+                already += 1
+                continue
+            db.execute("""
+                INSERT INTO position_close_requests(position_id,requested_ts_ms,note,status,close_pct)
+                VALUES (?,?,?,'CLOSE_REQUESTED',100)
+            """, (ident, now, message or "Flatten all"))
+            queued.append(ident)
+        audit(db, now, "USER", "FLATTEN_ALL_REQUESTED", "settings", None,
+              f"Flatten all: {len(queued)} close(s) queued, desk paused", queued_position_ids=queued,
+              already_queued_count=already, note=message)
+    return {"execution_mode": "PAUSED", "queued_position_ids": queued, "already_queued_count": already}
+
+
+def guard_entry(db, mode, symbol, max_open_positions, *, market=None, direction=None):
     if mode == "PAUSED":
         raise Conflict("execution is paused")
     if db.execute("SELECT halted_ts_ms FROM paper_risk_state WHERE singleton=1 AND halted_ts_ms IS NOT NULL").fetchone():
@@ -234,6 +326,11 @@ def guard_entry(db, mode, symbol, max_open_positions):
         raise Conflict(f"open position already exists for {symbol}")
     if len(open_symbols) >= max_open_positions:
         raise Conflict("maximum open paper positions reached")
+    cap = desk_setting(db, "max_same_direction_crypto") if market in {"spot", "perp"} else None
+    if cap is not None and direction in {"LONG", "SHORT"}:
+        count = same_direction_crypto(db, direction)
+        if count >= cap:
+            raise Conflict(direction_cap_message(count, direction, cap))
 
 
 def trailing_pct(payload):
@@ -362,11 +459,12 @@ def submit_manual(db, now, payload, sample, paper_config=None):
     limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {})}
     with transaction(db):
         current = settings(db, now)
-        guard_entry(db, current["execution_mode"], symbol, limits["max_open_positions"])
+        direction = payload.get("direction")
+        guard_entry(db, current["execution_mode"], symbol, limits["max_open_positions"], market=market,
+                    direction=direction)
         if db.execute("SELECT 1 FROM trade_proposals WHERE symbol=? AND status='APPROVED' AND expires_ts_ms>?",
                       (symbol, now)).fetchone():
             raise Conflict(f"an approved paper order already exists for {symbol}")
-        direction = payload.get("direction")
         if direction not in ("LONG", "SHORT") or (direction == "SHORT" and market == "spot"):
             raise ValueError("Spot paper orders support Long only." if market == "spot" else "Choose Long or Short.")
         leverage, margin = margin_inputs(payload, current if market == "perp" else {})
