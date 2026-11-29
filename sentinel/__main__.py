@@ -289,6 +289,12 @@ async def run_ingestion(store, config, seconds, enable_paper=False):
                 if paper is not None:
                     workers += [group.create_task(paper.bars.run(), name="bars"),
                                 group.create_task(paper.run(), name="paper")]
+                if store.db.execute("SELECT 1 FROM sqlite_schema WHERE name='watchdog_incidents'").fetchone():
+                    from .watchdog import Watchdog
+
+                    # Local SQLite and filesystem checks only; alerts go to Telegram when it is set up.
+                    watchdog = Watchdog(store, notifications[0] if notifications else None, started_ts_ms=started_utc)
+                    workers.append(group.create_task(watchdog.run(), name="watchdog"))
                 if paper is not None and notifications is not None:
                     from .telegram_ops import CommandPoller
 

@@ -342,6 +342,12 @@ function renderGlobal() {
   const vol = snapshot.regime?.vol_state;
   text("vol-badge", vol ? " · " + vol + " vol" : "");
   $("halt-badge").hidden = !snapshot.account?.halted_ts_ms;
+  const watch = snapshot.watchdog;
+  const alerts = watch?.open_count ?? 0;
+  $("watchdog-alerts").hidden = !alerts;
+  text("watchdog-alerts", alerts + (alerts === 1 ? " alert" : " alerts"));
+  $("watchdog-alerts").classList.toggle("reconnecting", alerts > 0 && !list(watch?.incidents).some(row => row.status === "OPEN" && row.severity === "CRITICAL"));
+  $("watchdog-alerts").classList.toggle("rose", list(watch?.incidents).some(row => row.status === "OPEN" && row.severity === "CRITICAL"));
   text("nav-pending", list(snapshot.proposals).filter(p => p.status === "PENDING").length);
 }
 
@@ -832,6 +838,184 @@ function svgNode(name, fields = {}, label) {
 }
 
 let chartSignature = "";
+// Phase 15C: watchdog, storage and the command palette.
+const CHECK_NAMES = {QUOTE_FREEZE:"Crypto quotes frozen", HIGH_FILL_DRIFT:"High fill drift", WAL_BLOAT:"Write-ahead log growing",
+  DB_GROWTH:"Database or disk size", PROPOSAL_BURST:"Burst of trade ideas", DISCONNECTED_ADAPTER:"Data feed disconnected"};
+
+function bytes(value) {
+  if (!Number.isFinite(value)) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let size = value, unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+  return (unit ? size.toFixed(size >= 100 ? 0 : size >= 10 ? 1 : 2) : String(size)) + " " + units[unit]
+    + (unit ? " (" + new Intl.NumberFormat("en-US").format(value) + " bytes)" : "");
+}
+
+function renderWatchdog() {
+  const watch = snapshot.watchdog;
+  $("watchdog-card").hidden = !watch;
+  if (!watch) return;
+  const stats = snapshot.storage_stats ?? {};
+  text("storage-db", bytes(stats.db_bytes));
+  text("storage-wal", bytes(stats.wal_bytes));
+  text("storage-disk", bytes(stats.free_disk_bytes));
+  text("watchdog-summary", watch.open_count ? watch.open_count + " open" : "All clear");
+  $("watchdog-summary").className = watch.open_count ? "amber-text" : "meta";
+  table("watchdog-body", list(watch.incidents), row => [CHECK_NAMES[row.check_key] ?? row.check_key,
+    [row.severity === "CRITICAL" ? "Critical" : "Warning", row.severity === "CRITICAL" ? "rose-text" : "amber-text"],
+    [row.status === "OPEN" ? "Open" : "Resolved", row.status === "OPEN" ? "" : "meta"], row.summary,
+    [stamp(row.opened_ts_ms), "mono"], [row.resolved_ts_ms ? stamp(row.resolved_ts_ms) : "—", "mono"]], 6, "No incidents recorded");
+}
+
+let palette = {items:[], index:0, mode:null, symbol:null};
+
+function paletteInstruments() {
+  const seen = new Map();
+  const add = (symbol, market, price, label) => {
+    const key = symbol + "|" + market;
+    if (!seen.has(key)) seen.set(key, {symbol, market, price, label});
+  };
+  for (const row of list(snapshot?.equity_tape)) add(row.symbol, "equity_sim", row.price, "Stock / ETF");
+  for (const row of list(snapshot?.market_tape?.crypto)) add(row.symbol, row.market_type,
+    Number.isFinite(row.bid) && Number.isFinite(row.ask) ? (row.bid + row.ask) / 2 : null, row.market_type === "perp" ? "Perpetual" : "Spot");
+  for (const row of list(snapshot?.crypto_movers)) add(row.symbol, "perp", row.price, "Perpetual (mover)");
+  return [...seen.values()];
+}
+
+function paletteCommands() {
+  const go = (view, label) => ({group:"Go to", label:"Go to " + label, run:() => showView(view)});
+  return [go("desk", "Desk"), go("proposals", "Proposals"), go("markets", "Markets"), go("journal", "Journal"), go("settings", "Settings"),
+    {group:"Action", label:"New Paper Trade (+ New Trade)", run:() => openManualTicket()},
+    {group:"Action", label:"Set Price Alert", keep:true, run:() => setPaletteMode("alert")},
+    {group:"Action", label:"Change Margin Mode & Leverage", run:() => {
+      showView("settings");
+      if (!$("settings-margin").disabled) $("settings-margin").click();
+      else $("settings-margin").scrollIntoView({block:"center"});
+    }},
+    {group:"Action", label:"Export Weekly Review (.md)", run:() => $("weekly-review").click()},
+    {group:"Action", label:"Toggle UTC / PKT", run:() => savePreferences({zone:preferences.zone === "UTC" ? "PKT" : "UTC"})},
+    {group:"Action", label:"Toggle Compact Density", run:() => savePreferences({density:preferences.density === "compact" ? "comfortable" : "compact"})},
+    {group:"Action", label:"Flatten All & Pause", run:() => { showView("desk"); $("flatten-all").click(); }},
+    ...list(snapshot?.proposals).filter(p => p.status === "PENDING").map(p => ({group:"Trade idea",
+      label:p.symbol + " " + p.direction + " idea #" + p.id + " (score " + number(p.composite_score, 0) + ")", run:() => openTicket(p.id)})),
+    ...paletteInstruments().map(item => ({group:item.label, label:item.symbol, keep:true, run:() => {
+      palette.symbol = item;
+      setPaletteMode("symbol");
+    }})),
+  ];
+}
+
+function symbolActions(item) {
+  return [{group:item.symbol, label:"Open Trade Ticket", run:() => openManualTicket(item.symbol, item.market)},
+    {group:item.symbol, label:"Set Price Alert", run:() => openAlertDialog(item.symbol, item.market, item.price)},
+    {group:item.symbol, label:"Filter in Markets", run:() => { marketFilter = item.symbol; $("equity-search").value = ""; showView("markets"); }}];
+}
+
+function setPaletteMode(mode) {
+  palette.mode = mode;
+  $("palette-input").value = "";
+  renderPalette();
+  $("palette-input").focus();
+}
+
+function paletteScore(label, term) {
+  const name = lower(label);
+  if (!term) return 1;
+  if (name.startsWith(term)) return 3;
+  if (name.split(/[^a-z0-9]+/).some(word => word.startsWith(term))) return 2.5;
+  if (name.includes(term)) return 2;
+  let at = 0;
+  for (const char of term) {  // Letters in order, like "nwt" for New Paper Trade.
+    at = name.indexOf(char, at);
+    if (at < 0) return 0;
+    at++;
+  }
+  return 1;
+}
+
+function renderPalette() {
+  const term = lower($("palette-input").value.trim());
+  const source = palette.mode === "symbol" ? symbolActions(palette.symbol)
+    : palette.mode === "alert" ? paletteInstruments().map(item => ({group:item.label, label:item.symbol,
+      run:() => openAlertDialog(item.symbol, item.market, item.price)}))
+    : paletteCommands();
+  $("palette-context").hidden = !palette.mode;
+  text("palette-context", palette.mode === "symbol" ? palette.symbol.symbol + ": choose an action. Backspace on an empty search goes back."
+    : palette.mode === "alert" ? "Set a price alert: choose a symbol." : "");
+  palette.items = source.map(item => ({...item, score:paletteScore(item.label, term)})).filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score).slice(0, 40);
+  palette.index = Math.min(palette.index, Math.max(0, palette.items.length - 1));
+  const listNode = $("palette-list");
+  if (!palette.items.length) return listNode.replaceChildren(el("li", "palette-empty meta", "No matches"));
+  listNode.replaceChildren(...palette.items.map((item, i) => {
+    const row = el("li", "palette-row");
+    row.id = "palette-item-" + i;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(i === palette.index));
+    row.append(el("span", "", item.label), el("span", "meta", item.group));
+    row.addEventListener("mousemove", () => { if (palette.index !== i) { palette.index = i; highlightPalette(); } });
+    row.addEventListener("click", () => choosePalette(i));
+    return row;
+  }));
+  highlightPalette();
+}
+
+function highlightPalette() {
+  nodes("#palette-list .palette-row").forEach((row, i) => row.setAttribute("aria-selected", String(i === palette.index)));
+  $("palette-input").setAttribute("aria-activedescendant", palette.items.length ? "palette-item-" + palette.index : "");
+  $("palette-item-" + palette.index)?.scrollIntoView({block:"nearest"});
+}
+
+function choosePalette(i) {
+  const item = palette.items[i];
+  if (!item) return;
+  if (!item.keep) $("command-palette").close();
+  item.run();
+}
+
+function openPalette() {
+  if (!snapshot || $("command-palette").open) return;
+  if (document.querySelector("dialog[open]")) return;  // Never stack over a ticket or confirmation.
+  palette = {items:[], index:0, mode:null, symbol:null};
+  $("palette-input").value = "";
+  $("command-palette").showModal();
+  renderPalette();
+  $("palette-input").focus();
+}
+
+// Phase 15C: benchmark overlays on the equity chart.
+const BENCH = {btc:{label:"BTC", color:"#EAE095", kind:"price"}, spy:{label:"SPY", color:"#38BDF8", kind:"price"},
+  shadow_radar:{label:"Raw Radar", color:"#8E8E98", kind:"r"}};
+const benchOn = new Set();
+
+function benchmarkLines(points) {
+  if (!points.length) return [];
+  const first = points[0], last = points.at(-1);
+  return [...benchOn].map(key => {
+    const raw = list(snapshot.benchmarks?.[key]).filter(p => p.ts_ms >= first.ts_ms && p.ts_ms <= last.ts_ms);
+    if (raw.length < 2) return {key, points:[], missing:true};
+    const base = raw[0].raw;
+    // Rebase to the first desk point in this window so every line starts at the same dollar value.
+    return {key, points:raw.map(p => ({ts_ms:p.ts_ms, value:BENCH[key].kind === "price"
+      ? first.equity_usd * p.raw / base : first.equity_usd * (1 + .01 * (p.raw - base))}))};
+  });
+}
+
+function renderBenchLegend(benches, first, last) {
+  const meta = $("bench-meta");
+  meta.hidden = !benches.length;
+  if (!benches.length) return;
+  const desk = first.equity_usd ? 100 * (last.equity_usd / first.equity_usd - 1) : null;
+  meta.replaceChildren(el("span", "", "Desk " + percent(desk, true)), ...benches.map(bench => {
+    const label = BENCH[bench.key].label;
+    if (bench.missing) return el("span", "meta", " vs " + label + ": not enough data in this window");
+    const end = bench.points.at(-1).value;
+    const span = el("span", "", " vs " + label + " " + percent(100 * (end / first.equity_usd - 1), true));
+    span.style.color = BENCH[bench.key].color;
+    return span;
+  }));
+}
+
 function renderChart() {
   const root = $("equity-chart");
   const source = list(snapshot.equity_curve);
@@ -841,7 +1025,8 @@ function renderChart() {
   const viewWidth = root.clientWidth;
   const openCount = list(snapshot.open_positions).length;
   const prior = source.findLast(p => Number.isFinite(p.equity_usd) && p.ts_ms < cutoff);
-  const signature = JSON.stringify([curveRange, preferences.zone, starting, viewWidth, openCount, prior, points]);
+  const benches = benchmarkLines(points);
+  const signature = JSON.stringify([curveRange, preferences.zone, starting, viewWidth, openCount, prior, points, benches]);
   if (signature === chartSignature) return;
   chartSignature = signature;
   if (!points.length) {
@@ -850,7 +1035,7 @@ function renderChart() {
     text("curve-meta", "");
     return empty(root, "No equity samples in this window");
   }
-  const values = points.map(p => p.equity_usd);
+  const values = [...points.map(p => p.equity_usd), ...benches.flatMap(line => line.points.map(p => p.value))];
   const low = Math.min(...values), high = Math.max(...values);
   const [first, last] = [points[0], points.at(-1)];
   const base = (prior ?? first).equity_usd;
@@ -858,6 +1043,7 @@ function renderChart() {
   const changePct = base ? percent(100 * change / base,true) : "—";
   text("trajectory-value", curveRange + ": " + usd(change,true) + " (" + changePct + ")");
   $("trajectory-value").className = "trajectory-value " + tone(change);
+  renderBenchLegend(benches, first, last);
   text("curve-meta", [
     low === high ? "Flat across window" : "",
     openCount + " open " + (openCount === 1 ? "position" : "positions"),
@@ -890,6 +1076,12 @@ function renderChart() {
     const ref = yPrice(starting);
     svg.append(svgNode("line",{x1:left,x2:right,y1:ref,y2:ref,class:"chart-reference","data-starting-balance":starting}));
     svg.append(svgNode("text",{x:w-1,y:ref+4,"text-anchor":"end",class:"chart-reference-label"},usd(starting)));
+  }
+  for (const bench of benches) {
+    const path = bench.points.filter(p => p.ts_ms >= first.ts_ms && p.ts_ms <= last.ts_ms)
+      .map(p => x(p) + " " + yPrice(p.value)).join(" L");
+    if (path) svg.append(svgNode("path", {d:"M" + path, fill:"none", stroke:BENCH[bench.key].color, "stroke-width":1.2,
+      "stroke-dasharray":"5 4", opacity:.9, "vector-effect":"non-scaling-stroke", class:"bench-line"}));
   }
   const line = points.map(p => x(p) + " " + y(p)).join(" L");
   if (points.length > 1) svg.append(
@@ -925,7 +1117,12 @@ function renderChart() {
     cross.setAttribute("visibility","visible");
     dot.setAttribute("cx",pos); dot.setAttribute("cy",y(p)); dot.setAttribute("visibility","visible");
     tip.replaceChildren(el("strong","",stamp(p.ts_ms)), el("span","","Equity " + usd(p.equity_usd)),
-      el("span","","Drawdown " + percent(p.drawdown_pct)));
+      el("span","","Drawdown " + percent(p.drawdown_pct)),
+      ...benches.map(bench => {
+        const at = bench.points.findLast(point => point.ts_ms <= p.ts_ms);
+        return el("span", "", BENCH[bench.key].label + " " + (at ? usd(at.value) + " (Desk " + usd(p.equity_usd - at.value, true) + ")"
+          : "no data yet"));
+      }));
     tip.hidden = false;
     const [rootWidth, tipWidth] = [root.clientWidth, tip.offsetWidth];
     const pixel = pos / w * rootWidth;
@@ -2482,6 +2679,7 @@ function renderJournal() {
     [percent(row.avg_mfe_pct,true),"num"], [percent(row.avg_mae_pct,true),"num"],
   ], 8, "Collecting 24h data…");
   renderAudit();
+  renderWatchdog();
   const health = list(snapshot.feed_health);
   const region = $("health-grid");
   text("health-summary",health.length ? health.filter(row=>row.status==="ok").length+" / "+health.length+" OK" : "—");
@@ -3117,7 +3315,7 @@ document.addEventListener("keydown",event=>{
     return;
   }
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || $("confirm-dialog").open || $("order-ticket").open
-      || $("trade-review").open || $("season-dialog").open || $("alert-dialog").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
+      || $("trade-review").open || $("season-dialog").open || $("alert-dialog").open || $("command-palette").open || event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
   if (/^[1-5]$/.test(event.key)) {
     event.preventDefault();
     showView(viewNames[Number(event.key)-1]);
@@ -3360,6 +3558,40 @@ for (const button of nodes("#funding-sort button")) button.addEventListener("cli
 for (const button of nodes("[data-intel]")) button.addEventListener("click",()=>{
   intelView = button.dataset.intel;
   if (snapshot) renderIntel();
+});
+for (const button of nodes("[data-bench]")) button.addEventListener("click",()=>{
+  const key = button.dataset.bench;
+  if (benchOn.has(key)) benchOn.delete(key); else benchOn.add(key);
+  button.setAttribute("aria-pressed", String(benchOn.has(key)));
+  chartSignature = null;
+  if (snapshot) renderChart();
+});
+$("palette-open").addEventListener("click",openPalette);
+document.addEventListener("keydown",event=>{
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && lower(event.key) === "k") {
+    event.preventDefault();
+    if ($("command-palette").open) $("command-palette").close(); else openPalette();
+  }
+});
+$("palette-input").addEventListener("input",()=>{ palette.index = 0; renderPalette(); });
+$("palette-input").addEventListener("keydown",event=>{
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const count = palette.items.length;
+    if (count) palette.index = (palette.index + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
+    highlightPalette();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    choosePalette(palette.index);
+  } else if (event.key === "Backspace" && !$("palette-input").value && palette.mode) {
+    event.preventDefault();
+    palette.mode = null;
+    renderPalette();
+  }
+});
+$("watchdog-alerts").addEventListener("click",()=>{
+  showView("journal");
+  requestAnimationFrame(() => $("watchdog-card").scrollIntoView({block:"start"}));
 });
 for (const button of nodes("[data-trade-scope]")) button.addEventListener("click",()=>{
   tradeScope = button.dataset.tradeScope;

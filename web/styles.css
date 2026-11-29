@@ -485,3 +485,25 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .corr-strong { color:#6EE7A0; }
 .corr-inverse { color:#F47174; }
 .playbook-fields { align-items:end; margin-top:8px; }
+
+/* Phase 15C watchdog, benchmarks and command palette */
+.status-button { border:0; background:none; padding:0; cursor:pointer; font:inherit; font-size:11px; }
+.status-button.rose { color:var(--coral); }
+.status-button.reconnecting { color:var(--sand); }
+.curve-foot { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+.bench-toggles { display:flex; gap:2px; }
+#bench-meta { margin-top:2px; }
+.storage-facts { margin:6px 0 10px; }
+#command-palette { width:min(620px, calc(100vw - 24px)); max-height:min(70dvh, 560px); padding:0; background:#141417;
+  border:1px solid #1D1D22; border-radius:16px; color:var(--text); margin-top:12vh; }
+#command-palette::backdrop { background:#08080Acc; }
+.palette-box { display:grid; grid-template-rows:auto auto 1fr auto; max-height:min(70dvh, 560px); }
+#palette-input { width:100%; border:0; border-bottom:1px solid #1D1D22; background:transparent; color:var(--text); font-size:15px;
+  padding:16px 18px; outline:none; border-radius:0; }
+#palette-context { padding:8px 18px 0; margin:0; }
+.palette-list { list-style:none; margin:0; padding:6px; overflow:auto; }
+.palette-row { display:flex; justify-content:space-between; gap:12px; padding:9px 12px; border-radius:10px; cursor:pointer; font-size:13px; }
+.palette-row[aria-selected="true"] { background:#1D1D22; }
+.palette-empty { padding:14px 12px; }
+.palette-hint { padding:8px 18px 12px; margin:0; border-top:1px solid #1D1D22; }
+.chart-tip:has(span:nth-of-type(3)) { border-radius:12px; max-width:calc(100% - 8px); flex-wrap:wrap; }
