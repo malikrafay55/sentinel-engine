@@ -20,7 +20,7 @@ from .integrations import (active_symbols, audit_management, credentials_for, ed
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .market_intel import cached_market_intel
-from .watchdog import database_path, storage_stats, watchdog_view
+from .watchdog import database_path, sampled_storage_stats, watchdog_view
 from .orders import cancel_order, is_conditional, order_rows, place_conditional
 from .outcomes import outcome_summary, simulate_calibration
 from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote, funding_scanner
@@ -384,7 +384,7 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     if view is not None:
         dashboard["watchdog"] = view
         path = database_path(db)
-        dashboard["storage_stats"] = storage_stats(path) if path else None
+        dashboard["storage_stats"] = sampled_storage_stats(path, now) if path else None
         dashboard["benchmarks"] = benchmark_curves(db, dashboard["equity_curve"])
     funding = funding_scanner(db, now)
     if funding is not None:

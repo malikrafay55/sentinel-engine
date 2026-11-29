@@ -188,7 +188,8 @@ def test_snapshot_carries_watchdog_storage_and_benchmarks(store):
     Watchdog(store, None, started_ts_ms=now - 10**6, disk_margin_bytes=-10**15).cycle(now)
     snapshot = dashboard_snapshot(store.db, now + 1)
     assert snapshot["watchdog"]["open_count"] == 1 and snapshot["watchdog"]["incidents"][0]["check_key"] == "QUOTE_FREEZE"
-    assert set(snapshot["storage_stats"]) == {"db_bytes", "wal_bytes", "free_disk_bytes"}
+    assert set(snapshot["storage_stats"]) == {"db_bytes", "wal_bytes", "free_disk_bytes", "sampled_ts_ms"}
+    assert dashboard_snapshot(store.db, now + 2)["storage_stats"] == snapshot["storage_stats"]  # sampled once a minute
     assert snapshot["storage_stats"]["db_bytes"] > 0
     assert set(snapshot["benchmarks"]) == {"btc", "spy", "shadow_radar"}
     assert json.dumps(snapshot["watchdog"])

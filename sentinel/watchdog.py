@@ -24,6 +24,20 @@ DEFAULTS = {"quote_age_ms": 45_000, "startup_grace_ms": 120_000, "drift_bps": 15
             "burst_window_ms": 15 * 60_000, "adapter_error_ms": 10 * 60_000, "interval_sec": 60}
 
 
+STATS_CACHE_MS = 60_000
+_stats_cache = {}
+
+
+def sampled_storage_stats(db_path, now):
+    """Storage sizes sampled once a minute for the snapshot, so free-disk jitter does not churn the 2s stream."""
+    hit = _stats_cache.get(db_path)
+    if hit and 0 <= now - hit[0] < STATS_CACHE_MS:
+        return hit[1]
+    stats = {**storage_stats(db_path), "sampled_ts_ms": now}
+    _stats_cache[db_path] = (now, stats)
+    return stats
+
+
 def storage_stats(db_path):
     path = Path(db_path)
     wal = Path(str(path) + "-wal")
