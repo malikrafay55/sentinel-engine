@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestServer
 from sentinel.desk import control
 from sentinel.journal import TAGS, auto_readiness, calibration
 from sentinel.models import utc_ms
+from sentinel.outcomes import outcome_summary
 from sentinel.paper import Paper
 from sentinel.radar import emit
 from sentinel.radar_feeds import save_equity
@@ -97,8 +98,9 @@ def test_auto_proposals_have_no_approval_time_and_mover_fills_are_delayed(store)
 
 
 def add_outcome(db, ident, trigger, score, decision, outcome):
-    status, origin = {"APPROVED": ("FAILED", "MANUAL"), "REJECTED": ("REJECTED", None),
-                      "EXPIRED": ("EXPIRED", None), "AUTO": ("FAILED", "AUTO")}[decision]
+    status, origin = {"APPROVED": ("APPROVED", "MANUAL"), "REJECTED": ("REJECTED", None),
+                      "EXPIRED": ("EXPIRED", None), "AUTO": ("FAILED", "AUTO"),
+                      "FAILED": ("FAILED", "MANUAL")}[decision]
     db.execute("""
         INSERT INTO trade_proposals(id,created_ts_ms,expires_ts_ms,status,execution_origin,asset_class,symbol,venue,
             market_type,direction,trigger_type,catalyst_score,technical_score,macro_score,composite_score,
@@ -230,3 +232,13 @@ def test_open_trades_cannot_be_journaled(store, regime):
     from sentinel.journal import update_journal
     with pytest.raises(Conflict):
         update_journal(store.db, NOW, ident, {"tags": ["Clean Setup"]}, audit)
+
+
+def test_failed_manual_approval_is_not_counted_as_an_approved_trade(store):
+    with store.db:
+        add_outcome(store.db, 1, "MOVER", 85, "APPROVED", "TARGET_HIT")
+        add_outcome(store.db, 2, "MOVER", 85, "FAILED", "STOP_HIT")  # approved, but the fill was refused
+    decisions = {row["decision"]: row for row in calibration(store.db)["by_decision"]}
+    assert decisions["APPROVED"]["count"] == 1
+    summary = {(row["trigger_type"], row["decision"]): row["count"] for row in outcome_summary(store.db)}
+    assert summary[("MOVER", "APPROVED")] == 1
