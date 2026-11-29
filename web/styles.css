@@ -452,3 +452,14 @@ dialog p { white-space:pre-line; color:var(--muted); }
 #season-dialog { max-width:440px; width:calc(100vw - 32px); }
 #season-dialog form { display:grid; gap:10px; }
 #season-dialog textarea { resize:vertical; }
+
+/* Phase 14E alerts and exports */
+.row-actions { display:inline-flex; gap:6px; align-items:center; justify-content:flex-end; }
+.icon-button { border:0; background:transparent; color:var(--muted); width:28px; height:28px; border-radius:999px; display:inline-grid; place-items:center; }
+.icon-button:hover { background:#292930; color:var(--text); }
+.subhead { font-size:12px; font-weight:500; color:var(--muted); margin:12px 0 4px; }
+#alert-dialog { max-width:400px; width:calc(100vw - 32px); }
+#alert-dialog form { display:grid; gap:10px; }
+.page-head a.button { text-decoration:none; }
+.telegram-commands { margin-top:12px; }
+.telegram-commands small { display:block; margin-top:3px; }

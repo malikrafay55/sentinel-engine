@@ -48,7 +48,7 @@ def test_migration_012_preserves_rows_settings_and_keys(tmp_path):
         for name, rows in before.items():
             now_rows = db.execute(f"SELECT * FROM {name} ORDER BY 1").fetchall()
             if name == "runtime_settings":
-                now_rows = [row for row in now_rows if row[0] not in NEW_KEYS]
+                now_rows = [row for row in now_rows if row[0] not in {*NEW_KEYS, "telegram_commands_enabled"}]
             assert [row[:len(rows[0])] for row in now_rows] == rows, name
         seeded = {key: json.loads(value) for key, value in db.execute(
             "SELECT key,value_json FROM runtime_settings WHERE key IN (?,?,?)", tuple(NEW_KEYS))}

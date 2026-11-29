@@ -6,13 +6,14 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 
 from . import charts
 from .calendar import calendar_status
-from .desk import (Conflict, audit, flatten_all, soft_pause, start_new_season, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
+from .desk import (Conflict, alert_rows, audit, cancel_alert, create_alert, flatten_all, soft_pause, start_new_season, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
                    instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
 from .integrations import (active_symbols, audit_management, credentials_for, edit_integration, get_row, legacy_env,
                            read_secrets, secrets_path, snapshot_integrations, test_connection)
@@ -300,6 +301,9 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
         account.update(daily_loss_pct=losses.get("daily_loss_pct"), weekly_loss_pct=losses.get("weekly_loss_pct"),
                        soft_pause_reason=reason, soft_pause_ts_ms=since)
         dashboard["portfolio_exposure"] = portfolio_exposure(db, dashboard["open_positions"], dashboard["market_tape"])
+    alerts = alert_rows(db)
+    if alerts is not None:
+        dashboard["price_alerts"] = alerts
     if has_leverage:
         account["scorecard"].update(wins=total["wins"], losses=total["losses"])
         limits["maintenance_margin_rate"] = MAINTENANCE_MARGIN_RATE
@@ -371,6 +375,12 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
             return flatten_all(db, utc_ms(), payload)
         if action == "season":
             return start_new_season(db, utc_ms(), payload)
+        if action == "alert":
+            return create_alert(db, utc_ms(), payload)
+        if action == "alert_cancel":
+            if payload != {}:
+                raise ValueError("Expected an empty request.")
+            return cancel_alert(db, utc_ms(), ident)
         if action == "journal":
             with transaction(db):
                 return update_journal(db, utc_ms(), ident, payload, audit)
@@ -660,6 +670,22 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         hub.positioning_cache.set(symbol, view, 60 if view["available"] else 15)
         return no_store(view)
 
+    async def weekly_review_endpoint(request):
+        check_loopback(request)
+        from .review_pack import review_days, weekly_review
+
+        try:
+            days = review_days(request.query.get("days"))
+            now = utc_ms()
+            report = await asyncio.to_thread(read_only, database, lambda db: weekly_review(db, now, days, paper_config))
+        except ValueError as error:
+            return no_store({"error": str(error)}, 400)
+        except sqlite3.OperationalError:
+            return no_store({"error": "Review database temporarily unavailable."}, 503)
+        day = datetime.fromtimestamp(now / 1000, timezone.utc).strftime("%Y-%m-%d")
+        return web.Response(text=report, content_type="text/markdown", charset="utf-8", headers={
+            "Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="sentinel-weekly-review-{day}.md"'})
+
     async def journal_endpoint(request):
         check_loopback(request)
         try:
@@ -706,7 +732,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     def action_handler(action, *, management=False):
         async def handle(request):
             check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten",
-                                                                            "season", "simulate"},
+                                                                            "season", "simulate", "alert",
+                                                                            "alert_cancel"},
                            require_action=True)
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(reason="application/json required")
@@ -748,7 +775,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                 return web.json_response({"error": str(error)}, status=400)
             except sqlite3.OperationalError:
                 return web.json_response({"error": "control database temporarily unavailable"}, status=503)
-            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual", "season"} else 200)
+            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual", "season", "alert"} else 200)
         return handle
 
     app = web.Application(client_max_size=8192)
@@ -767,8 +794,11 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post(r"/api/positions/{id:\d+}/journal", action_handler("journal"))
     app.router.add_post("/api/desk/flatten-all", action_handler("flatten"))
     app.router.add_post("/api/seasons/reset", action_handler("season"))
+    app.router.add_post("/api/alerts", action_handler("alert"))
+    app.router.add_post(r"/api/alerts/{id:\d+}/cancel", action_handler("alert_cancel"))
     app.router.add_post("/api/calibration/simulate", action_handler("simulate"))
     app.router.add_get("/api/journal/trades", journal_endpoint, allow_head=False)
+    app.router.add_get("/api/export/weekly-review", weekly_review_endpoint, allow_head=False)
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
     app.router.add_get("/api/candles", candles_endpoint, allow_head=False)

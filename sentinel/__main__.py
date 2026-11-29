@@ -289,6 +289,12 @@ async def run_ingestion(store, config, seconds, enable_paper=False):
                 if paper is not None:
                     workers += [group.create_task(paper.bars.run(), name="bars"),
                                 group.create_task(paper.run(), name="paper")]
+                if paper is not None and notifications is not None:
+                    from .telegram_ops import CommandPoller
+
+                    # Idle until the operator turns commands on in Settings; read-only plus /pause.
+                    poller = CommandPoller(store, notifications[0], paper_config=config.get("paper"))
+                    workers.append(group.create_task(poller.run(), name="telegram_commands"))
                 LOG.info("started duration=%s paper=%s",
                          f"{seconds:.3f}s" if seconds is not None else "until stopped", enable_paper)
                 await stop.wait()

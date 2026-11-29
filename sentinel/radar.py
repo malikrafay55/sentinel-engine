@@ -16,7 +16,7 @@ from .integrations import (active_symbols, credentials_for, integration_rows, le
                            read_secrets, row_config, sec_identity, secrets_path, webhook_ping)
 from .llm_triage import CatalystTriage
 from .models import synthetic_quote, utc_ms
-from .outcomes import evaluate_outcomes, missing_perp_horizons
+from .outcomes import evaluate_outcomes, missing_perp_horizons, observed_prices
 from .paper import quote_is_fresh, records, transaction
 from .polling import normalize_news
 from .radar_feeds import (CORE, DEFAULT_MOVER_EXCLUSIONS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote,
@@ -338,6 +338,7 @@ class Radar:
                     AND status IN ('APPROVED','PENDING') AND expires_ts_ms>?
                 UNION SELECT symbol FROM proposal_outcomes WHERE market_type='equity_sim'
                     AND eval_24h_ts_ms IS NULL AND created_ts_ms>=?
+                UNION SELECT symbol FROM price_alerts WHERE market_type='equity_sim' AND status='ACTIVE'
             """, (now, now - 25 * HOUR)) if row[0] not in watchlist]
             results = await asyncio.gather(*(self.equity(s, s not in watchlist) for s in [*sorted(watchlist), *extra]),
                                            return_exceptions=True)
@@ -848,13 +849,59 @@ class Radar:
             evaluate_outcomes(self.db, self.runtime.quotes, sample_at, fallback)
             await asyncio.sleep(max(0, 60 - (loop.time() - start)))
 
+    def check_price_alerts(self, now):
+        """Trigger custom price alerts. With no active alerts this is a single indexed lookup."""
+        active = records(self.db, "SELECT * FROM price_alerts WHERE status='ACTIVE'")
+        if not active:
+            return []
+        prices = observed_prices(self.db, self.runtime.quotes, now)
+        for row in records(self.db, """
+            SELECT q.symbol,q.market_type,q.bid,q.ask,q.received_ts_ms FROM crypto_quotes q
+            JOIN (SELECT DISTINCT symbol,market_type FROM price_alerts WHERE status='ACTIVE'
+                  AND market_type IN ('spot','perp')) a ON a.symbol=q.symbol AND a.market_type=q.market_type
+            WHERE q.is_delayed=0 AND q.received_ts_ms BETWEEN ? AND ?
+              AND q.id=(SELECT id FROM crypto_quotes WHERE symbol=q.symbol AND market_type=q.market_type
+                        ORDER BY received_ts_ms DESC,id DESC LIMIT 1)
+        """, (now - 15_000, now)):
+            prices.setdefault((row["symbol"], row["market_type"]),
+                              ((row["bid"] + row["ask"]) / 2, row["received_ts_ms"]))
+        fired = []
+        for alert in active:
+            sample = prices.get((alert["symbol"], alert["market_type"]))
+            if sample is None:
+                continue
+            price = sample[0]
+            if not (price >= alert["target_price"] if alert["condition"] == "ABOVE" else price <= alert["target_price"]):
+                continue
+            with transaction(self.db):
+                changed = self.db.execute("""
+                    UPDATE price_alerts SET status='TRIGGERED',triggered_ts_ms=?,triggered_price=?
+                    WHERE id=? AND status='ACTIVE'
+                """, (max(now, alert["created_ts_ms"]), price, alert["id"])).rowcount
+                if not changed:
+                    continue
+                audit(self.db, now, "SYSTEM", "PRICE_ALERT_TRIGGERED", "price_alert", alert["id"],
+                      f"{alert['symbol']} crossed {alert['condition'].lower()} {alert['target_price']:g}",
+                      symbol=alert["symbol"], market_type=alert["market_type"], condition=alert["condition"],
+                      target_price=alert["target_price"], price=price)
+            fired.append(alert["id"])
+            if self.sender is not None:
+                note = f"\n{html.escape(alert['note'][:200], quote=False)}" if alert["note"] else ""
+                self.sender.offer(f"<b>Price Alert Triggered</b>\n{html.escape(alert['symbol'], quote=False)} crossed "
+                                  f"{alert['condition'].lower()} ${alert['target_price']:,.2f} (now ${price:,.2f}){note}")
+        return fired
+
     async def run(self):
         next_scan = 0
+        next_alerts = 0
         while True:
             now = utc_ms()
             if now >= next_scan:
                 self.scans(now)
                 next_scan = now + 30_000
+            if now >= next_alerts:
+                self.check_price_alerts(now)
+                next_alerts = now + 10_000
             failures = await self.prepare_entry_quotes(now)
             self.execution_tick(utc_ms(), failed_entry_quotes=failures)
             await asyncio.sleep(1)

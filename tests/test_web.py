@@ -24,7 +24,7 @@ SCHEMA = {
     "signals", "equity_curve", "news", "feed_health",
     "settings", "equity_tape", "crypto_movers", "proposals", "audit_log", "paper_limits",
     "outcome_summary", "last_scan", "proposal_mover_quotes", "integrations", "indicators", "macro_calendar",
-    "calibration", "execution_quality", "auto_readiness", "portfolio_exposure", "active_season", "seasons",
+    "calibration", "execution_quality", "auto_readiness", "portfolio_exposure", "active_season", "seasons", "price_alerts",
 }
 ACCOUNT = {
     "starting_balance_usd", "balance_usd", "equity_usd", "peak_equity_usd", "drawdown_pct",
@@ -318,7 +318,7 @@ def test_legacy_v3_snapshot_keeps_phase4a_contract(tmp_path):
         assert set(payload) == SCHEMA - {
             "settings", "equity_tape", "crypto_movers", "proposals", "audit_log", "paper_limits",
     "outcome_summary", "last_scan", "proposal_mover_quotes", "integrations", "indicators", "macro_calendar",
-            "calibration", "execution_quality", "auto_readiness", "portfolio_exposure", "active_season", "seasons",
+            "calibration", "execution_quality", "auto_readiness", "portfolio_exposure", "active_season", "seasons", "price_alerts",
         }
 
 
