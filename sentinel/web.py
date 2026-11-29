@@ -783,6 +783,19 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         return web.Response(text=report, content_type="text/markdown", charset="utf-8", headers={
             "Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="sentinel-weekly-review-{day}.md"'})
 
+    async def attribution_endpoint(request):
+        check_loopback(request)
+        from .attribution import attribution_view
+
+        try:
+            scope = request.query.get("scope", "season")
+            result = await asyncio.to_thread(read_only, database, lambda db: attribution_view(db, scope))
+        except ValueError as error:
+            return no_store({"error": str(error)}, 400)
+        except sqlite3.OperationalError:
+            return no_store({"error": "Analytics database temporarily unavailable."}, 503)
+        return no_store(result)
+
     async def journal_endpoint(request):
         check_loopback(request)
         try:
@@ -915,6 +928,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post(r"/api/alerts/{id:\d+}/cancel", action_handler("alert_cancel"))
     app.router.add_post("/api/calibration/simulate", action_handler("simulate"))
     app.router.add_get("/api/journal/trades", journal_endpoint, allow_head=False)
+    app.router.add_get("/api/analytics/attribution", attribution_endpoint, allow_head=False)
     app.router.add_get("/api/export/weekly-review", weekly_review_endpoint, allow_head=False)
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)

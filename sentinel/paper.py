@@ -267,6 +267,10 @@ class Paper:
         self.config = config
         self.configured_starting = float(config["starting_balance_usd"])
         self.has_seasons = has_seasons(self.db)
+        from .telemetry import has_telemetry
+
+        # Replays keep their frozen schema of results; telemetry belongs to the live desk.
+        self.has_telemetry = self.DESK_GUARDS and has_telemetry(self.db)
         self.has_partials = has_active_desk(self.db)
         self.marks = {}
         self.live_perp_quotes = {}
@@ -400,7 +404,7 @@ class Paper:
 
     def submit(self, now, strategy, context, idea, *, risk_pct=None, delayed=False, atomic=True,
                leverage=1, margin_mode="CROSS", target_margin_usd=None, trailing_stop_pct=None,
-               fill_price=None, exclude_order=None, tp1=None):
+               fill_price=None, exclude_order=None, tp1=None, telemetry=None):
         quote = context.quote
         if idea.direction not in {"LONG", "SHORT"} or (idea.direction == "SHORT" and quote.market_type == "spot"):
             raise ValueError("invalid strategy direction for market")
@@ -463,6 +467,18 @@ class Paper:
                 touch = quote.bid if idea.direction == "LONG" else quote.ask
                 db.execute("UPDATE paper_positions SET trailing_stop_pct=?,peak_favorable_price=? WHERE id=?",
                            (trailing_stop_pct, touch, position.lastrowid))
+            if self.has_telemetry:
+                from .telemetry import capture_entry_telemetry
+
+                sign = 1 if idea.direction == "LONG" else -1
+                stop_fill = idea.stop * (1 - sign * self.slip)
+                fee_rate = self.fee(quote.market_type)
+                info = telemetry or {}
+                capture_entry_telemetry(
+                    db, position.lastrowid, info.get("proposal"), quote, info.get("meta"), now,
+                    risk_unit=sign * (price - stop_fill) + fee_rate * (price + stop_fill),
+                    sizing_mode="MARGIN_USD" if target_margin_usd is not None else "RISK_PCT",
+                    reference=info.get("reference", idea.entry), season_id=self.season_id)
             if tp1 is not None:
                 db.execute("UPDATE paper_positions SET tp1_price=?,tp1_close_pct=?,auto_breakeven_on_tp1=? WHERE id=?",
                            (tp1["tp1_price"], tp1["tp1_close_pct"], int(tp1["auto_breakeven_on_tp1"]), position.lastrowid))
@@ -600,6 +616,10 @@ class Paper:
                 # The simplified simulator absorbs gap losses beyond isolated collateral.
                 net = -p["margin_used_usd"]
                 gross = net - p["funding_usd"] + fees
+            if self.has_telemetry:
+                from .telemetry import update_path_telemetry
+
+                update_path_telemetry(self.db, p, touch, net, now)
             reason = None
             mark_price = quote.mark_price if quote.mark_price is not None else touch
             if liq is not None and (p["id"] in self.pending_liquidations or sign * (mark_price - liq) <= 0):
@@ -629,6 +649,10 @@ class Paper:
                         gross_pnl_usd=?,fees_usd=?,funding_usd=?,net_pnl_usd=?,unrealized_pnl_usd=0 WHERE id=?
                 """, (now, exit_price, reason, gross, fees, funding, net, p["id"]))
                 self.ledger(now, "CLOSE", p["id"], reason + (" · isolated loss capped at margin" if capped else ""))
+                if self.has_telemetry:
+                    from .telemetry import finalize_exit_telemetry
+
+                    finalize_exit_telemetry(self.db, p["id"], now)
                 self.pending_liquidations.discard(p["id"])
                 return reason
             elif p["unrealized_pnl_usd"] != net:
