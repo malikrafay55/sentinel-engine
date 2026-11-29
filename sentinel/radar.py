@@ -17,12 +17,13 @@ from .integrations import (active_symbols, credentials_for, integration_rows, le
 from .llm_triage import CatalystTriage
 from .models import synthetic_quote, utc_ms
 from .outcomes import evaluate_outcomes, missing_perp_horizons, observed_prices
-from .paper import quote_is_fresh, records, transaction
+from .paper import has_orders, quote_is_fresh, records, transaction
 from .polling import normalize_news
 from .radar_feeds import (CORE, DEFAULT_MOVER_EXCLUSIONS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote,
                           fetch_open_perp, fetch_perp_prices, local_date, mover_threshold, save_equity)
 from .sec import Directory, FILINGS, filing_entry, filing_index_items, ticker_directory
 from .journal import fill_telemetry, has_journal, record_fill_telemetry
+from .orders import approval_tp1, resolve_proposal
 from .signal_rules import TECHNICAL_KEYS, default_rules, indicators, score_breakdown
 from .strategies.base import Idea
 
@@ -266,6 +267,7 @@ class Radar:
         self.last_directory = 0
         self.equity_limit = asyncio.Semaphore(5)
         self.mover_ranges = {}
+        self.has_orders = has_orders(self.db)
 
     def watchlist(self):
         return active_symbols(self.db, "equity_watchlist", CORE)
@@ -339,6 +341,7 @@ class Radar:
                 UNION SELECT symbol FROM proposal_outcomes WHERE market_type='equity_sim'
                     AND eval_24h_ts_ms IS NULL AND created_ts_ms>=?
                 UNION SELECT symbol FROM price_alerts WHERE market_type='equity_sim' AND status='ACTIVE'
+                UNION SELECT symbol FROM pending_orders WHERE market_type='equity_sim' AND status='WORKING'
             """, (now, now - 25 * HOUR)) if row[0] not in watchlist]
             results = await asyncio.gather(*(self.equity(s, s not in watchlist) for s in [*sorted(watchlist), *extra]),
                                            return_exceptions=True)
@@ -359,8 +362,10 @@ class Radar:
     async def poll_open_perps(self):
         core = set(self.config.get("crypto", {}).get("symbols", ()))
         symbols = [symbol for symbol, in self.db.execute("""
-            SELECT DISTINCT symbol FROM paper_positions
-            WHERE status='OPEN' AND market_type='perp' AND venue='binance' ORDER BY symbol
+            SELECT symbol FROM paper_positions
+            WHERE status='OPEN' AND market_type='perp' AND venue='binance'
+            UNION SELECT symbol FROM pending_orders WHERE status='WORKING' AND market_type='perp' AND venue='binance'
+            ORDER BY symbol
         """) if symbol not in core]
         if not symbols:
             return
@@ -693,15 +698,21 @@ class Radar:
         self.paper.fund(now)
         self.store.check_disk(now)
         with transaction(self.db):
-            expired = self.db.execute("""
+            # Proposals behind a working Limit / Stop-Entry order resolve with that order instead.
+            resting = ("AND id NOT IN (SELECT proposal_id FROM pending_orders WHERE status='WORKING' "
+                       "AND proposal_id IS NOT NULL)" if self.has_orders else "")
+            expired = self.db.execute(f"""
                 UPDATE trade_proposals SET status='EXPIRED',decided_ts_ms=?,decision_note='Review window expired'
-                WHERE status IN ('PENDING','APPROVED') AND expires_ts_ms<=? RETURNING id
+                WHERE status IN ('PENDING','APPROVED') AND expires_ts_ms<=? {resting} RETURNING id
             """, (now, now)).fetchall()
             for ident, in expired:
                 audit(self.db, now, "SYSTEM", "PROPOSAL_EXPIRED", "proposal", ident, "Review window expired")
             apply_soft_breakers(self.db, now, self.paper.account().equity)
             mode = settings(self.db, now)
-            approvals = records(self.db, "SELECT * FROM trade_proposals WHERE status='APPROVED' ORDER BY decided_ts_ms,id")
+            if self.has_orders:
+                self.check_working_orders(now, mode)
+            approvals = records(self.db, f"SELECT * FROM trade_proposals WHERE status='APPROVED' {resting} "
+                                         "ORDER BY decided_ts_ms,id")
             blocked_event = None
             if any(row["execution_origin"] == "AUTO" for row in approvals):
                 event_rule = indicators(self.db)["macro_event_guard"]
@@ -752,6 +763,7 @@ class Radar:
         reason = "NO_FRESH_EXECUTABLE_QUOTE"
         position = None
         target_margin = approval_sizing(self.db, ident) if row["execution_origin"] in {"MANUAL", "DISCRETIONARY"} else None
+        tp1 = approval_tp1(self.db, ident) if self.has_orders and row["execution_origin"] in {"MANUAL", "DISCRETIONARY"} else None
         margin_details = ({"sizing_mode": "MARGIN_USD", "requested_margin_usd": target_margin}
                           if target_margin is not None else {})
         regime = current_regime(self.db)
@@ -773,7 +785,7 @@ class Radar:
                 SimpleNamespace(quote=quote, regime=SimpleNamespace(id=regime_id), trigger_close=trigger), idea,
                 risk_pct=row["suggested_risk_pct"], delayed=bool(quote.is_delayed), atomic=False,
                 leverage=row["leverage"], margin_mode=row["margin_mode"], target_margin_usd=target_margin,
-                trailing_stop_pct=row["trailing_stop_pct"])
+                trailing_stop_pct=row["trailing_stop_pct"], tp1=tp1)
             if result:
                 signal = self.db.execute("""
                     SELECT id,rejection_reason FROM signals WHERE strategy_name=? AND symbol=?
@@ -803,6 +815,94 @@ class Radar:
               source_age_ms=meta["source_age_ms"] if meta else None, **margin_details)
         self.offer_webhook("sentinel.execution", id=ident, status=status, symbol=row["symbol"],
                            direction=row["direction"], position_id=position, reason=reason)
+
+    def check_working_orders(self, now, mode):
+        """Expire, trigger and fill resting Limit / Stop-Entry orders. Runs inside execution_tick's transaction."""
+        for ident, proposal_id in self.db.execute("""
+            UPDATE pending_orders SET status='EXPIRED',resolved_ts_ms=MAX(?,created_ts_ms),result_note='Order expired'
+            WHERE status='WORKING' AND expires_ts_ms<=? RETURNING id,proposal_id
+        """, (now, now)).fetchall():
+            resolve_proposal(self.db, now, {"proposal_id": proposal_id}, "EXPIRED", f"Working order #{ident} expired")
+            audit(self.db, now, "SYSTEM", "ORDER_EXPIRED", "order", ident, "Working order expired", proposal_id=proposal_id)
+        if mode["execution_mode"] == "PAUSED" or self.db.execute(
+                "SELECT 1 FROM paper_risk_state WHERE singleton=1 AND halted_ts_ms IS NOT NULL").fetchone():
+            return  # New entries wait; timed-out orders still expire.
+        for order in records(self.db, "SELECT * FROM pending_orders WHERE status='WORKING' ORDER BY created_ts_ms,id"):
+            order = dict(order)
+            quote, meta = self._resolve_quote(order["symbol"], order["market_type"], order["venue"], now, allow_mover=False)
+            if not quote and order["market_type"] != "equity_sim":
+                quote = persisted_crypto_quote(self.db, order["symbol"], order["market_type"], order["venue"], now,
+                                               max_age=self.paper.config["max_quote_age_ms"])
+                meta = quote and {"quote_source": "live_bbo", "quote_age_ms": now - quote.received_ts_ms,
+                                  "source_age_ms": None if quote.source_ts_ms is None else now - quote.source_ts_ms}
+            if not quote:
+                continue
+            sign = 1 if order["direction"] == "LONG" else -1
+            touch = quote.ask if sign == 1 else quote.bid
+            reached = (sign * (touch - order["trigger_price"]) <= 0 if order["order_type"] == "LIMIT"
+                       else sign * (touch - order["trigger_price"]) >= 0)
+            if reached:
+                self.fill_order(order, quote, meta, now)
+
+    def fill_order(self, order, quote, meta, now):
+        ident = order["id"]
+        row = dict(records(self.db, "SELECT * FROM trade_proposals WHERE id=?", (order["proposal_id"],))[0])
+        regime = current_regime(self.db)
+        position, reason = None, "NO_FRESH_EXECUTABLE_QUOTE"
+        if self.db.execute("SELECT 1 FROM paper_positions WHERE symbol=? AND status='OPEN'", (order["symbol"],)).fetchone():
+            reason = "SYMBOL_ALREADY_OPEN"
+        elif not (row["regime_snapshot_id"] or regime):
+            reason = "REGIME_UNAVAILABLE"
+        else:
+            source = quote.source_ts_ms or quote.received_ts_ms
+            trigger = min(now, quote.received_ts_ms, source) - 1
+            if not quote.is_delayed and self.db.execute("""
+                    SELECT 1 FROM signals WHERE strategy_name=? AND symbol=? AND trigger_close_ts_ms>=?
+                """, (RADAR_STRATEGY.name, order["symbol"], trigger)).fetchone():
+                return  # Wait for a distinct quote after a previous trade on this symbol.
+            idea = Idea(order["direction"], order["trigger_price"], order["stop_loss"], order["take_profit"],
+                        row["composite_score"] / 100, row["rationale"])
+            tp1 = None if order["tp1_price"] is None else {key: order[key] for key in
+                                                             ("tp1_price", "tp1_close_pct", "auto_breakeven_on_tp1")}
+            result = self.paper.submit(now, RADAR_STRATEGY,
+                SimpleNamespace(quote=quote, regime=SimpleNamespace(id=row["regime_snapshot_id"] or regime["id"]),
+                                trigger_close=trigger), idea,
+                risk_pct=order["risk_pct"] if order["risk_pct"] is not None else row["suggested_risk_pct"], delayed=bool(quote.is_delayed), atomic=False, leverage=order["leverage"],
+                margin_mode=order["margin_mode"], target_margin_usd=order["requested_margin_usd"],
+                trailing_stop_pct=order["trailing_stop_pct"],
+                fill_price=order["trigger_price"] if order["order_type"] == "LIMIT" else None,
+                exclude_order=ident, tp1=tp1)
+            reason = result or "SIGNAL_ALREADY_PROCESSED"
+            if result:
+                signal = self.db.execute("""
+                    SELECT id,rejection_reason FROM signals WHERE strategy_name=? AND symbol=?
+                    AND trigger_close_ts_ms=? ORDER BY id DESC LIMIT 1
+                """, (RADAR_STRATEGY.name, order["symbol"], trigger)).fetchone()
+                reason = signal[1] or result
+                if result == "EXECUTED":
+                    filled, = records(self.db, "SELECT id,entry_price FROM paper_positions WHERE signal_id=?", (signal[0],))
+                    position = filled["id"]
+                    if has_journal(self.db):
+                        # Fill speed is measured from the trigger, and drift from the trigger price.
+                        record_fill_telemetry(self.db, position, fill_telemetry(
+                            {**row, "ref_price": order["trigger_price"], "decided_ts_ms": now}, filled["entry_price"], meta, now))
+        status = "FILLED" if position else "FAILED"
+        self.db.execute("""
+            UPDATE pending_orders SET status=?,resolved_ts_ms=MAX(?,created_ts_ms),position_id=?,result_note=? WHERE id=?
+        """, (status, now, position, "Filled" if position else reason, ident))
+        self.db.execute("""
+            UPDATE trade_proposals SET status=?,decided_ts_ms=?,decision_note=?,position_id=? WHERE id=?
+        """, ("EXECUTED" if position else "FAILED", now, f"{order['order_type']} order #{ident}: {reason}", position,
+              row["id"]))
+        audit(self.db, now, "SYSTEM", "ORDER_" + status, "order", ident, reason, proposal_id=row["id"],
+              position_id=position, order_type=order["order_type"], trigger_price=order["trigger_price"],
+              touch_price=quote.ask if order["direction"] == "LONG" else quote.bid,
+              quote_source=meta["quote_source"] if meta else None)
+        audit(self.db, now, "SYSTEM", "PROPOSAL_" + ("EXECUTED" if position else "FAILED"), "proposal", row["id"], reason,
+              origin=row["execution_origin"], position_id=position, order_id=ident)
+        self.offer_webhook("sentinel.execution", id=row["id"], status="EXECUTED" if position else "FAILED",
+                           symbol=order["symbol"], direction=order["direction"], position_id=position, reason=reason,
+                           order_id=ident)
 
     def monitor(self, now):
         for row in records(self.db, """

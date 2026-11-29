@@ -463,3 +463,12 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .page-head a.button { text-decoration:none; }
 .telegram-commands { margin-top:12px; }
 .telegram-commands small { display:block; margin-top:3px; }
+
+/* Phase 15A resting orders and scaled exits */
+.entry-switch { margin-bottom:8px; }
+.scale-exit { margin-top:10px; }
+.scale-exit summary { cursor:pointer; font-size:12px; color:var(--muted); }
+.scale-exit[open] summary { margin-bottom:8px; color:var(--text); }
+.scale-exit .toggle-row { margin-top:8px; }
+.working-orders { margin-top:12px; }
+.tp1-note { color:var(--muted); }
