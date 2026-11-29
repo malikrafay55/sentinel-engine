@@ -24,6 +24,7 @@ from .radar_feeds import (CORE, DEFAULT_MOVER_EXCLUSIONS, FEED_ERRORS, fetch_equ
 from .sec import Directory, FILINGS, filing_entry, filing_index_items, ticker_directory
 from .journal import fill_telemetry, has_journal, record_fill_telemetry
 from .market_intel import regime_risk
+from .telemetry import evaluate_post_exit, missing_post_exit_perps
 from .orders import approval_tp1, resolve_proposal
 from .signal_rules import TECHNICAL_KEYS, default_rules, indicators, score_breakdown
 from .strategies.base import Idea
@@ -790,7 +791,8 @@ class Radar:
                 SimpleNamespace(quote=quote, regime=SimpleNamespace(id=regime_id), trigger_close=trigger), idea,
                 risk_pct=row["suggested_risk_pct"], delayed=bool(quote.is_delayed), atomic=False,
                 leverage=row["leverage"], margin_mode=row["margin_mode"], target_margin_usd=target_margin,
-                trailing_stop_pct=row["trailing_stop_pct"], tp1=tp1)
+                trailing_stop_pct=row["trailing_stop_pct"], tp1=tp1,
+                telemetry={"proposal": row, "meta": meta, "reference": row["ref_price"]})
             if result:
                 signal = self.db.execute("""
                     SELECT id,rejection_reason FROM signals WHERE strategy_name=? AND symbol=?
@@ -876,7 +878,8 @@ class Radar:
                 margin_mode=order["margin_mode"], target_margin_usd=order["requested_margin_usd"],
                 trailing_stop_pct=order["trailing_stop_pct"],
                 fill_price=order["trigger_price"] if order["order_type"] == "LIMIT" else None,
-                exclude_order=ident, tp1=tp1)
+                exclude_order=ident, tp1=tp1,
+                telemetry={"proposal": row, "meta": meta, "reference": order["trigger_price"]})
             reason = result or "SIGNAL_ALREADY_PROCESSED"
             if result:
                 signal = self.db.execute("""
@@ -946,12 +949,14 @@ class Radar:
             now = utc_ms()
             sample_at, fallback = now, {}
             symbols = missing_perp_horizons(self.db, self.runtime.quotes, now)
+            symbols |= missing_post_exit_perps(self.db, self.runtime.quotes, now)
             if symbols:
                 try:
                     sample_at, fallback = await fetch_perp_prices(self.session, symbols)
                 except (*FEED_ERRORS, TimeoutError) as error:
                     LOG.warning("shadow outcome price batch unavailable: %s", error)
             evaluate_outcomes(self.db, self.runtime.quotes, sample_at, fallback)
+            evaluate_post_exit(self.db, self.runtime.quotes, sample_at, fallback)
             await asyncio.sleep(max(0, 60 - (loop.time() - start)))
 
     def check_price_alerts(self, now):
