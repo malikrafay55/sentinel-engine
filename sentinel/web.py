@@ -19,9 +19,11 @@ from .integrations import (active_symbols, audit_management, credentials_for, ed
                            read_secrets, secrets_path, snapshot_integrations, test_connection)
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
+from .orders import cancel_order, is_conditional, order_rows, place_conditional
 from .outcomes import outcome_summary, simulate_calibration
 from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote
-from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, active_season, has_active_desk, margin_metrics,
+from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, active_season, has_active_desk, has_tp1, margin_metrics,
+                    order_reserved,
                     period_loss_pct,
                     records, transaction)
 from .signal_rules import indicator_change, indicator_views, recorded_breakdown
@@ -156,6 +158,8 @@ def trade_shape(db):
     trade_columns = POSITION
     if active_desk:
         trade_columns += ",trailing_stop_pct,peak_favorable_price,realized_partial_pnl_usd"
+    if has_tp1(db):
+        trade_columns += ",tp1_price,tp1_close_pct,tp1_hit,auto_breakeven_on_tp1"
     if has_leverage:
         trade_columns += ",margin_mode,leverage,margin_used_usd,liquidation_price"
     journal = has_journal(db)
@@ -304,6 +308,10 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     alerts = alert_rows(db)
     if alerts is not None:
         dashboard["price_alerts"] = alerts
+    orders = order_rows(db)
+    if orders is not None:
+        dashboard["working_orders"] = orders
+        account["reserved_order_margin_usd"] = order_reserved(db)
     if has_leverage:
         account["scorecard"].update(wins=total["wins"], losses=total["losses"])
         limits["maintenance_margin_rate"] = MAINTENANCE_MARGIN_RATE
@@ -377,6 +385,13 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
             return start_new_season(db, utc_ms(), payload)
         if action == "alert":
             return create_alert(db, utc_ms(), payload)
+        if action == "order_cancel":
+            if payload != {}:
+                raise ValueError("Expected an empty request.")
+            return cancel_order(db, utc_ms(), ident)
+        if action in {"conditional", "approve_conditional"}:
+            return place_conditional(db, utc_ms(), payload, quote, limits,
+                                     proposal_id=ident if action == "approve_conditional" else None)
         if action == "alert_cancel":
             if payload != {}:
                 raise ValueError("Expected an empty request.")
@@ -733,7 +748,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         async def handle(request):
             check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten",
                                                                             "season", "simulate", "alert",
-                                                                            "alert_cancel"},
+                                                                            "alert_cancel", "conditional",
+                                                                            "order_cancel"},
                            require_action=True)
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(reason="application/json required")
@@ -745,7 +761,23 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                     raise ValueError("invalid id")
                 if action == "close" and isinstance(payload, dict) and "close_pct" in payload:
                     check_loopback(request, require_origin=True, require_action=True)
-                if action == "manual":
+                if action == "conditional" and not is_conditional(payload):
+                    raise ValueError("order_type must be LIMIT or STOP_ENTRY")
+                if action in {"manual", "conditional"} and is_conditional(payload):
+                    symbol, market = instrument(payload.get("symbol"), payload.get("market_type"))
+                    quote = await order_quote(symbol, market)
+                    result = await asyncio.to_thread(write_control, database, "conditional", ident, payload,
+                                                     paper_config=paper_config, quote=quote)
+                elif action == "approve" and is_conditional(payload):
+                    check_loopback(request, require_origin=True, require_action=True)
+                    row = await asyncio.to_thread(read_only, database, lambda db: db.execute(
+                        "SELECT symbol,market_type FROM trade_proposals WHERE id=?", (ident,)).fetchone())
+                    if row is None:
+                        raise KeyError("proposal not found")
+                    quote = await order_quote(row[0], row[1])
+                    result = await asyncio.to_thread(write_control, database, "approve_conditional", ident, payload,
+                                                     paper_config=paper_config, quote=quote)
+                elif action == "manual":
                     symbol, market = manual_instrument(payload)
                     quote = await order_quote(symbol, market)
                     result = await asyncio.to_thread(write_control, database, action, ident, payload,
@@ -775,7 +807,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                 return web.json_response({"error": str(error)}, status=400)
             except sqlite3.OperationalError:
                 return web.json_response({"error": "control database temporarily unavailable"}, status=503)
-            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual", "season", "alert"} else 200)
+            return web.json_response(result, status=202 if action in {"close", "flatten"} else 201 if action in {"add", "manual", "season", "alert", "conditional"} or (
+                action == "approve" and isinstance(result, dict) and "trigger_price" in result) else 200)
         return handle
 
     app = web.Application(client_max_size=8192)
@@ -795,6 +828,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post("/api/desk/flatten-all", action_handler("flatten"))
     app.router.add_post("/api/seasons/reset", action_handler("season"))
     app.router.add_post("/api/alerts", action_handler("alert"))
+    app.router.add_post("/api/orders/conditional", action_handler("conditional"))
+    app.router.add_post(r"/api/orders/{id:\d+}/cancel", action_handler("order_cancel"))
     app.router.add_post(r"/api/alerts/{id:\d+}/cancel", action_handler("alert_cancel"))
     app.router.add_post("/api/calibration/simulate", action_handler("simulate"))
     app.router.add_get("/api/journal/trades", journal_endpoint, allow_head=False)

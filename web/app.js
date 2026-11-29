@@ -367,6 +367,10 @@ function tick() {
     updateFreshness();
     updateReleaseCountdowns();
   }
+  for (const time of $("view-" + activeView).querySelectorAll("[data-order-expires]")) {
+    const remaining = (Number(time.dataset.orderExpires) - serverNow()) / 1000;
+    time.textContent = remaining <= 0 ? "Expiring" : "Expires in " + duration(remaining, true);
+  }
   for (const time of $("view-" + activeView).querySelectorAll("[data-expires]")) {
     const remaining = (Number(time.dataset.expires) - serverNow()) / 1000;
     time.textContent = remaining <= 0 ? "Expired" : duration(remaining, true);
@@ -569,9 +573,12 @@ function renderOpen() {
     segment.title = open[i].symbol + " · " + usd(value) + " margin used";
     return segment;
   }) : []));
-  const available = capacity === null ? null : Math.max(0, capacity - marginReserved(open));
+  const orderReserve = snapshot.account?.reserved_order_margin_usd ?? 0;
+  const available = capacity === null ? null : Math.max(0, capacity - marginReserved(open) - orderReserve);
   $("capital-labels").replaceChildren(el("strong", "", "Margin Used " + usd(total)),
+    ...(orderReserve > 0 ? [el("span", "", "Order Margin Reserved " + usd(orderReserve))] : []),
     el("span", "", "Available Margin " + usd(available)));
+  renderWorkingOrders();
   const ratio = snapshot.account?.margin_ratio_pct;
   $("margin-ratio").hidden = !open.some(position => position.market_type === "perp" && position.leverage > 1);
   globalBadge("margin-ratio", "Margin Ratio " + percent(ratio), ratio >= 80 ? "amber" : "");
@@ -589,8 +596,58 @@ function renderOpen() {
       liq.title = "Estimated paper liquidation price";
       size.append(liq);
     }
+    if (Number.isFinite(p.tp1_price)) {
+      const scaled = el("span", "tp1-note", p.tp1_hit ? (p.auto_breakeven_on_tp1 ? "TP1 hit, stop at breakeven" : "TP1 hit")
+        : "TP1 " + price(p.tp1_price));
+      scaled.title = p.tp1_hit ? "The first take-profit slice has filled" : "Takes " + number(p.tp1_close_pct, 0)
+        + "% off at " + price(p.tp1_price) + (p.auto_breakeven_on_tp1 ? ", then moves the stop to breakeven" : "");
+      size.append(scaled);
+    }
     row.append(el("strong","",p.symbol), el("span",p.direction === "LONG" ? "green-text" : "rose-text",p.direction),
       size, el("span",tone(p.unrealized_pnl_usd),usd(p.unrealized_pnl_usd,true)), manage);
+    return row;
+  }));
+}
+
+function livePrice(symbol, market) {
+  if (market === "equity_sim") return list(snapshot.equity_tape).find(row => row.symbol === symbol)?.price ?? null;
+  const row = list(snapshot.market_tape?.crypto).find(item => item.symbol === symbol && item.market_type === market);
+  return row && Number.isFinite(row.bid) && Number.isFinite(row.ask) ? (row.bid + row.ask) / 2 : null;
+}
+
+async function cancelWorkingOrder(order) {
+  if (!await confirmAction("Cancel " + order.symbol + " order?", "The " + (order.order_type === "LIMIT" ? "Limit" : "Stop Entry")
+    + " order at " + price(order.trigger_price) + " stops working and its reserved margin is released.", "Cancel Order", true)) return;
+  try {
+    await post("/api/orders/" + order.id + "/cancel", {});
+    notify("Order cancelled");
+    await refresh();
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function renderWorkingOrders() {
+  const working = list(snapshot.working_orders).filter(row => row.status === "WORKING");
+  $("working-orders").hidden = !working.length;
+  text("working-title", "Working Orders (" + working.length + ")");
+  const body = $("working-body");
+  if (body.contains(document.activeElement)) return;
+  body.replaceChildren(...working.map(order => {
+    const row = el("div", "position-row working-row");
+    const current = livePrice(order.symbol, order.market_type);
+    const distance = Number.isFinite(current) ? 100 * (order.trigger_price / current - 1) : null;
+    const detail = el("span", "meta position-size");
+    detail.append(el("span", "", (order.order_type === "LIMIT" ? "Limit " : "Stop Entry ") + price(order.trigger_price)),
+      el("span", "", Number.isFinite(distance) ? percent(distance, true) + " away" : "No live price"),
+      el("span", "", usd(order.reserved_margin_usd) + " reserved"));
+    const expiry = el("span", "meta mono");
+    expiry.dataset.orderExpires = order.expires_ts_ms;
+    expiry.textContent = "Expires in " + duration(Math.max(0, order.expires_ts_ms - serverNow()) / 1000, true);
+    const cancel = action("Cancel", () => cancelWorkingOrder(order));
+    cancel.setAttribute("aria-label", "Cancel working order for " + order.symbol);
+    row.append(el("strong", "", order.symbol), el("span", order.direction === "LONG" ? "green-text" : "rose-text", order.direction),
+      detail, expiry, cancel);
     return row;
   }));
 }
@@ -1135,6 +1192,7 @@ function openTicket(id) {
   $("ticket-stop").value=p.stop_loss ?? "";
   $("ticket-target").value=p.take_profit ?? "";
   $("ticket-note").value="";
+  resetEntryTerms();
   delete $("ticket-message").dataset.error;
   const story=$("ticket-story");
   story.replaceChildren();
@@ -1174,6 +1232,7 @@ function openManualTicket(symbol="", market="perp") {
   $("manual-market").value=market;
   for (const id of ["ticket-story","ticket-ai","ticket-catalyst-badges","ticket-indicators","ticket-reject"]) $(id).hidden=true;
   $("ticket-form").reset();
+  resetEntryTerms();
   $("ticket-risk").value=Math.min(1,snapshot.paper_limits?.max_risk_pct ?? 1);
   updateTicketSizing("RISK_PCT");
   updateManualInstrument();
@@ -1330,7 +1389,7 @@ function ticketEstimate(p, payload, quote, limits, open, equity) {
 
 // Phase 14C: pure-SVG candles with live bracket lines. No chart library.
 const CHART_COLORS = {up:"#6EE7A0", down:"#F47174", ema:"#B18CFE", entry:"#F4F4F6", target:"#6EE7A0",
-  stop:"#F47174", liq:"#EAE095", grid:"#1E1E24", text:"#8E8E98"};
+  stop:"#F47174", liq:"#EAE095", trigger:"#B18CFE", tp1:"#A8DDBB", grid:"#1E1E24", text:"#8E8E98"};
 const CHART_OUTLIER = 0.25;
 const chartData = new Map();
 const chartView = {ticket:{interval:"15m", key:"", levels:[]}, manage:{interval:"15m", key:"", levels:[]}};
@@ -1491,9 +1550,68 @@ function drawCandles(scope) {
   root.title = "Last " + price(last) + ". Lines more than 25% from the last price are pinned to the edge with an arrow.";
 }
 
-function bracketLevels(entry, stop, target, liquidation) {
-  return [{kind:"target", label:"TP", value:target}, {kind:"entry", label:"Entry", value:entry},
+function bracketLevels(entry, stop, target, liquidation, extra = {}) {
+  const levels = [{kind:"target", label:"TP", value:target}, {kind:"entry", label:"Entry", value:entry},
     {kind:"stop", label:"SL", value:stop}, {kind:"liq", label:"Liq", value:liquidation}];
+  if (Number.isFinite(extra.trigger)) levels.push({kind:"trigger", label:"Trigger", value:extra.trigger});
+  if (Number.isFinite(extra.tp1)) levels.push({kind:"tp1", label:"TP1", value:extra.tp1});
+  return levels;
+}
+
+// Phase 15A: resting entries and the TP1 scaled exit.
+let ticketEntry = "MARKET";
+let tp1Slice = 50;
+
+function resetEntryTerms() {
+  ticketEntry = "MARKET";
+  tp1Slice = 50;
+  $("ticket-entry").value = "";
+  $("ticket-ttl").value = "24";
+  $("ticket-tp1").value = "";
+  $("ticket-be").checked = false;
+  $("ticket-scale").open = false;
+  applyEntryType();
+  selected("[data-tp1-slice]", "tp1Slice", "50");
+}
+
+function applyEntryType() {
+  selected("[data-entry]", "entry", ticketEntry);
+  const resting = ticketEntry !== "MARKET";
+  $("entry-fields").hidden = $("entry-help").hidden = !resting;
+  $("ticket-entry").disabled = $("ticket-ttl").disabled = !resting;
+  text("entry-help", ticketEntry === "LIMIT" ? "Buys a dip (or sells a bounce) at your price or better. Fills at exactly your price."
+    : ticketEntry === "STOP_ENTRY" ? "Enters only once price breaks through your level, at the market with normal slippage." : "");
+}
+
+function entryTerms() {
+  const terms = {};
+  if (ticketEntry !== "MARKET") Object.assign(terms, {order_type:ticketEntry, trigger_price:$("ticket-entry").valueAsNumber,
+    ttl_hours:Number($("ticket-ttl").value)});
+  const tp1 = $("ticket-tp1").valueAsNumber;
+  if (Number.isFinite(tp1)) Object.assign(terms, {tp1_price:tp1, tp1_close_pct:tp1Slice,
+    auto_breakeven_on_tp1:$("ticket-be").checked});
+  return terms;
+}
+
+function entryProblem(p, quote) {
+  if (ticketEntry === "MARKET") return null;
+  const entry = $("ticket-entry").valueAsNumber;
+  if (!(entry > 0)) return "Enter the entry price for this order.";
+  if (!quote) return "Waiting for a fresh quote to place this order against.";
+  const sign = p.direction === "LONG" ? 1 : -1;
+  const touch = sign === 1 ? quote.ask : quote.bid;
+  if (ticketEntry === "LIMIT" && sign * (entry - touch) >= 0)
+    return "A pullback entry must be " + (sign === 1 ? "below" : "above") + " the current price (" + price(touch) + ").";
+  if (ticketEntry === "STOP_ENTRY" && sign * (entry - touch) <= 0)
+    return "A breakout entry must be " + (sign === 1 ? "above" : "below") + " the current price (" + price(touch) + ").";
+  return null;
+}
+
+function tp1Problem(p, entry, target) {
+  const tp1 = $("ticket-tp1").valueAsNumber;
+  if (!Number.isFinite(tp1)) return $("ticket-be").checked ? "Set a TP1 price to use auto-breakeven." : null;
+  const sign = p.direction === "LONG" ? 1 : -1;
+  return sign * (tp1 - entry) > 0 && sign * (target - tp1) > 0 ? null : "TP1 must be between the entry and the Take Profit.";
 }
 
 function sameDirectionCount(p, open) {
@@ -1516,7 +1634,7 @@ function renderTicket() {
   const manual = manualOrder;
   const manualQuote = manual ? manualTicketQuote() : null;
   const reference = manualQuote ?? manual?.quote;
-  const p = manual ? {symbol:manual.symbol, market_type:manual.market, direction:manual.direction,
+  let p = manual ? {symbol:manual.symbol, market_type:manual.market, direction:manual.direction,
     ref_price:reference ? (reference.bid+reference.ask)/2 : NaN} : findProposal(ticketId);
   const message = $("ticket-message");
   const current = Boolean(manual) || proposalAvailable(p);
@@ -1540,9 +1658,14 @@ function renderTicket() {
   const payload = ticketPayload();
   const {risk_pct, margin_usd, stop_loss, take_profit} = payload;
   const open = list(snapshot.open_positions);
+  const resting = ticketEntry !== "MARKET";
+  const entryPrice = $("ticket-entry").valueAsNumber;
+  const live = p;
+  if (resting && entryPrice > 0) p = {...p, ref_price:entryPrice};
   const equity = snapshot.account?.equity_usd;
+  const orderReserve = snapshot.account?.reserved_order_margin_usd ?? 0;
   const marginAvailable = limits && Number.isFinite(equity)
-    ? Math.max(0, equity * limits.max_portfolio_notional_x - marginReserved(open)) : null;
+    ? Math.max(0, equity * limits.max_portfolio_notional_x - marginReserved(open) - orderReserve) : null;
   const marginInput = $("ticket-margin-amount");
   marginInput.max = marginAvailable ?? "";
   const {risk, reward} = bracketMath(p, stop_loss, take_profit);
@@ -1556,16 +1679,18 @@ function renderTicket() {
   Object.entries(validity).forEach(([id, valid]) => $(id).setAttribute("aria-invalid", String(!valid)));
   const valid = Object.values(validity).every(Boolean);
   const now = serverNow();
-  const quote = manual ? manualQuote : ticketQuote(p, now, limits?.max_quote_age_ms ?? 3000);
+  const quote = manual ? manualQuote : ticketQuote(live, now, limits?.max_quote_age_ms ?? 3000);
   const mark = quote ? (quote.bid + quote.ask) / 2 : null;
-  const drift = mark !== null && p.ref_price > 0 ? 100 * (mark / p.ref_price - 1) : null;
+  const drift = mark !== null && live.ref_price > 0 ? 100 * (mark / live.ref_price - 1) : null;
   const caution = Math.abs(drift) >= 2;
   text("ticket-live", quote ? price(mark) + " · " + percent(drift, true) + " vs ref · " +
     quote.label + " · " + duration(age(quote.received_ts_ms), true) + " old" +
     (caution ? " · Price drift ≥2%" : "") : manual && reference && reference.market_state==="CLOSED"
     ? "Market closed · Last price " + price(p.ref_price) : "No fresh quote available for this estimate");
   $("ticket-live").classList.toggle("amber-text", caution || !quote);
-  const estimate = valid && quote && limits ? ticketEstimate(p, payload, quote, limits, open, equity) : {};
+  // A resting order is sized as if filled at its entry price, which is how the desk reserves its margin.
+  const sizingQuote = resting && entryPrice > 0 && quote ? {...quote, bid:entryPrice, ask:entryPrice} : quote;
+  const estimate = valid && sizingQuote && limits ? ticketEstimate(p, payload, sizingQuote, limits, open, equity) : {};
   const isPerp = p.market_type === "perp";
   const guard = !quote && valid && isPerp && payload.leverage > 1 && limits
     ? ticketEstimate(p, payload, {bid:p.ref_price * .9998, ask:p.ref_price * 1.0002}, limits, open, equity)
@@ -1573,7 +1698,8 @@ function renderTicket() {
   const lever = payload.leverage;
   text("ticket-margin", isPerp ? marginName(payload.margin_mode) + " · " + lever + "x ▾" : "1x · Spot / Stock");
   $("ticket-margin").disabled = !isPerp || !current || busy;
-  text("ticket-approve", manual ? "Place Paper Order" :
+  const restingLabel = ticketEntry === "LIMIT" ? "Limit" : "Stop Entry";
+  text("ticket-approve", resting ? "Place " + restingLabel + " Order" : manual ? "Place Paper Order" :
     "Approve Trade (" + (isPerp ? leverageLabel(payload.margin_mode, lever) : "1x") + ")");
   renderLadder($("ticket-ladder"), p, stop_loss, take_profit);
   text("ticket-power-label", "Buying Power (" + lever + "x)");
@@ -1591,7 +1717,11 @@ function renderTicket() {
   text("ticket-fees", usd(estimate.fees));
   text("ticket-binding", estimate.binding ?? "—");
   const liquidation = isPerp && lever > 1 ? (estimate.liquidation ?? guard.liquidation) : null;
-  setChart("ticket", p.symbol, p.market_type, bracketLevels(p.ref_price, stop_loss, take_profit, liquidation));
+  setChart("ticket", p.symbol, p.market_type, bracketLevels(resting ? live.ref_price : p.ref_price, stop_loss, take_profit,
+    liquidation, {trigger:resting ? entryPrice : NaN, tp1:$("ticket-tp1").valueAsNumber}));
+  const entryIssue = entryProblem(live, quote);
+  const tp1Issue = tp1Problem(p, p.ref_price, take_profit);
+  const workingCount = list(snapshot.working_orders).filter(row => row.status === "WORKING").length;
   const remaining = p.expires_ts_ms - now;
   const equityQuote = p.market_type === "equity_sim" &&
     (manual ? reference : list(snapshot.equity_tape).find(row => row.symbol === p.symbol));
@@ -1606,12 +1736,18 @@ function renderTicket() {
     [sameDirectionBlocked(p, open), sameDirectionMessage(p, open)],
     [p.market_type === "equity_sim" && (!equityQuote || equityQuote.market_state === "CLOSED"), "Equity market is closed."],
     [manual && !quote, "Waiting for a fresh quote."],
+    [Boolean(entryIssue), entryIssue],
+    [resting && workingCount >= 10, "You already have 10 working orders. Cancel one first."],
+    [resting && list(snapshot.working_orders).some(row => row.status === "WORKING" && row.symbol === p.symbol),
+      "A working order already exists for this symbol."],
+    [Boolean(tp1Issue), tp1Issue],
     [manual && !$("manual-trail").validity.valid, "Trailing Stop must be from 0.25% to 25%."],
     [!validity["ticket-risk"], "Risk must be between 0.0001% and " + maxRisk + "%."],
     [!validity["ticket-margin-amount"], marginAvailable >= 10
       ? "Enter margin from $10 to " + usd(marginAvailable) + "." : "Available margin is below $10."],
-    [!valid, "Stop loss and take profit must bracket the reference in the trade direction."],
-    [estimate.outside, "Live price already outside bracket."],
+    [!valid, resting ? "Stop loss and take profit must bracket the entry price in the trade direction."
+      : "Stop loss and take profit must bracket the reference in the trade direction."],
+    [!resting && estimate.outside, "Live price already outside bracket."],
     [estimate.noQuantity, "No trade size fits the current limits."],
     [guard.liquidationBeforeEntry || guard.stopBeyondLiquidation, STOP_LIQUIDATION_ERROR],
   ];
@@ -2992,6 +3128,25 @@ $("order-ticket").addEventListener("close",()=>{
 for (const button of nodes("[data-sizing]")) {
   button.addEventListener("click", () => { updateTicketSizing(button.dataset.sizing); renderTicket(); });
 }
+for (const button of nodes("[data-entry]")) button.addEventListener("click",()=>{
+  ticketEntry = button.dataset.entry;
+  applyEntryType();
+  if (ticketEntry !== "MARKET" && !($("ticket-entry").valueAsNumber > 0)) {
+    const p = manualOrder ? null : findProposal(ticketId);
+    const reference = manualOrder ? manualTicketQuote() ?? manualOrder.quote : null;
+    const base = p?.ref_price ?? (reference ? (reference.bid + reference.ask) / 2 : NaN);
+    const long = (manualOrder?.direction ?? p?.direction) === "LONG";
+    const step = ticketEntry === "LIMIT" ? (long ? -0.01 : 0.01) : (long ? 0.01 : -0.01);
+    if (Number.isFinite(base)) $("ticket-entry").value = Number((base * (1 + step)).toPrecision(6));
+  }
+  delete $("ticket-message").dataset.error;
+  renderTicket();
+});
+for (const button of nodes("[data-tp1-slice]")) button.addEventListener("click",()=>{
+  tp1Slice = Number(button.dataset.tp1Slice);
+  selected("[data-tp1-slice]", "tp1Slice", button.dataset.tp1Slice);
+  renderTicket();
+});
 $("ticket-form").addEventListener("input",()=>{
   delete $("ticket-message").dataset.error;
   renderTicket();
@@ -3005,9 +3160,11 @@ $("ticket-form").addEventListener("submit",async event=>{
     renderTicket();
     try {
       const placed=await post("/api/orders/manual",{...ticketPayload(),symbol:draft.symbol,market_type:draft.market,
-        direction:draft.direction,sizing_mode:ticketSizing,trailing_stop_pct:$("manual-trail").valueAsNumber || null});
+        direction:draft.direction,sizing_mode:ticketSizing,trailing_stop_pct:$("manual-trail").valueAsNumber || null,
+        ...entryTerms()});
       if (manualOrder===draft) $("order-ticket").close();
-      notify("Paper order #" + placed.id + " queued");
+      notify(placed.trigger_price ? (placed.order_type === "LIMIT" ? "Limit" : "Stop Entry") + " order #" + placed.id
+        + " working at " + price(placed.trigger_price) : "Paper order #" + placed.id + " queued");
       await refresh();
     } catch(error) {
       if (manualOrder===draft) $("ticket-message").dataset.error=error.message;
@@ -3018,7 +3175,7 @@ $("ticket-form").addEventListener("submit",async event=>{
     return;
   }
   const id=ticketId;
-  if (await decideProposal(id,"approve",ticketPayload()) && ticketId===id) $("order-ticket").close();
+  if (await decideProposal(id,"approve",{...ticketPayload(),...entryTerms()}) && ticketId===id) $("order-ticket").close();
 });
 $("ticket-reject").addEventListener("click",async ()=>{
   const id=ticketId;

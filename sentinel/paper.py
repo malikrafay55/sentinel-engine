@@ -167,6 +167,23 @@ def reserved_margin(db, excluding=None):
     """, (excluding,)).fetchone()[0]
 
 
+def has_orders(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='pending_orders'").fetchone())
+
+
+def order_reserved(db, excluding_order=None):
+    """Margin held back for working Limit / Stop-Entry orders so they cannot over-commit the account."""
+    if not has_orders(db):
+        return 0.0
+    return db.execute("""
+        SELECT TOTAL(reserved_margin_usd) FROM pending_orders WHERE status='WORKING' AND id IS NOT ?
+    """, (excluding_order,)).fetchone()[0]
+
+
+def has_tp1(db):
+    return any(row[1] == "tp1_price" for row in db.execute("PRAGMA table_info(paper_positions)"))
+
+
 def position_liquidation(db, position, equity):
     liq = position["liquidation_price"]
     if liq is not None and position["margin_mode"] == "CROSS":
@@ -192,7 +209,7 @@ def margin_metrics(positions, prices, equity):
 
 
 def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage=1,
-               margin_mode="CROSS", target_margin_usd=None):
+               margin_mode="CROSS", target_margin_usd=None, fill_price=None):
     if equity <= 0:
         return None, "NONPOSITIVE_EQUITY"
     slip = config["slippage_bps"] / 10_000
@@ -202,7 +219,8 @@ def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage
         return None, "SPOT_SHORT_DISABLED"
     touch = quote.ask if sign == 1 else quote.bid
     opposite = quote.bid if sign == 1 else quote.ask
-    entry = touch * (1 + sign * slip)
+    # A resting limit order fills at its own price; everything else pays the spread and slippage.
+    entry = touch * (1 + sign * slip) if fill_price is None else fill_price
     stop_fill = idea.stop * (1 - sign * slip)
     if sign * (opposite - idea.stop) <= 0 or sign * (idea.target - entry) <= 0:
         return None, "BRACKET_NOT_EXECUTABLE"
@@ -351,7 +369,7 @@ class Paper:
         return reserved_margin(self.db, excluding)
 
     def allocation(self, quote, idea, now, risk_pct=None, *, leverage=1, margin_mode="CROSS",
-                   target_margin_usd=None):
+                   target_margin_usd=None, fill_price=None, exclude_order=None):
         if quote.market_type != "perp":
             leverage, margin_mode = 1, "CROSS"
         elif type(leverage) is not int or not 1 <= leverage <= 100 or margin_mode not in MARGIN_MODES:
@@ -375,12 +393,14 @@ class Paper:
                if self.DESK_GUARDS and quote.market_type in {"spot", "perp"} else None)
         if cap is not None and same_direction_crypto(self.db, idea.direction) >= cap:
             return None, "MAX_SAME_DIRECTION_CRYPTO"
-        return size_trade(quote, idea, account.equity, self.config, self.reserved_margin(),
+        reserved = self.reserved_margin() + order_reserved(self.db, exclude_order)
+        return size_trade(quote, idea, account.equity, self.config, reserved,
                           risk_pct=risk_pct, leverage=leverage, margin_mode=margin_mode,
-                          target_margin_usd=target_margin_usd)
+                          target_margin_usd=target_margin_usd, fill_price=fill_price)
 
     def submit(self, now, strategy, context, idea, *, risk_pct=None, delayed=False, atomic=True,
-               leverage=1, margin_mode="CROSS", target_margin_usd=None, trailing_stop_pct=None):
+               leverage=1, margin_mode="CROSS", target_margin_usd=None, trailing_stop_pct=None,
+               fill_price=None, exclude_order=None, tp1=None):
         quote = context.quote
         if idea.direction not in {"LONG", "SHORT"} or (idea.direction == "SHORT" and quote.market_type == "spot"):
             raise ValueError("invalid strategy direction for market")
@@ -414,12 +434,14 @@ class Paper:
                 db.execute("UPDATE signals SET status='EXPIRED',rejection_reason=? WHERE id=?",
                            ("STALE_OR_PRE_CLOSE_QUOTE", signal_id))
                 return "EXPIRED"
-            if leverage == 1 and margin_mode == "CROSS" and risk_pct is None and target_margin_usd is None:
+            if (leverage == 1 and margin_mode == "CROSS" and risk_pct is None and target_margin_usd is None
+                    and fill_price is None and exclude_order is None):
                 # The frozen replay overrides allocation with the original three-argument signature.
                 order, reason = self.allocation(quote, idea, now)
             else:
                 order, reason = self.allocation(quote, idea, now, risk_pct, leverage=leverage,
-                                                margin_mode=margin_mode, target_margin_usd=target_margin_usd)
+                                                margin_mode=margin_mode, target_margin_usd=target_margin_usd,
+                                                fill_price=fill_price, exclude_order=exclude_order)
             if reason:
                 db.execute("UPDATE signals SET status='REJECTED_RISK',rejection_reason=? WHERE id=?",
                            (reason, signal_id))
@@ -441,6 +463,9 @@ class Paper:
                 touch = quote.bid if idea.direction == "LONG" else quote.ask
                 db.execute("UPDATE paper_positions SET trailing_stop_pct=?,peak_favorable_price=? WHERE id=?",
                            (trailing_stop_pct, touch, position.lastrowid))
+            if tp1 is not None:
+                db.execute("UPDATE paper_positions SET tp1_price=?,tp1_close_pct=?,auto_breakeven_on_tp1=? WHERE id=?",
+                           (tp1["tp1_price"], tp1["tp1_close_pct"], int(tp1["auto_breakeven_on_tp1"]), position.lastrowid))
             db.execute("UPDATE signals SET status='EXECUTED' WHERE id=?", (signal_id,))
             note = repr(fee)
             if leverage != 1 or margin_mode != "CROSS":
@@ -516,6 +541,25 @@ class Paper:
               exit_price=exit_price, net_pnl_usd=net, remaining_qty=remaining)
         return "PARTIAL_CLOSE"
 
+    def take_first_profit(self, position, now, exit_price, sign, stop):
+        """Close the TP1 slice once, then optionally lift the stop to a fee-adjusted breakeven."""
+        p = position
+        self.partial_close(p, now, p["tp1_close_pct"], exit_price, sign)
+        self.db.execute("UPDATE paper_positions SET tp1_hit=1 WHERE id=?", (p["id"],))
+        breakeven = moved = None
+        if p["auto_breakeven_on_tp1"]:
+            breakeven = p["entry_price"] * (1 + sign * (2 * self.fee(p["market_type"]) + self.slip))
+            if sign * (breakeven - stop) > 0:
+                self.db.execute("UPDATE paper_positions SET stop_loss=? WHERE id=?", (breakeven, p["id"]))
+                moved = breakeven
+        from .desk import audit
+
+        audit(self.db, now, "SYSTEM", "TP1_HIT_AUTO_BREAKEVEN" if p["auto_breakeven_on_tp1"] else "TP1_HIT",
+              "position", p["id"], "First take-profit filled" + (", stop moved to breakeven" if moved else ""),
+              tp1_price=p["tp1_price"], close_pct=p["tp1_close_pct"], exit_price=exit_price,
+              breakeven_price=breakeven, previous_stop=stop, new_stop=moved if moved is not None else stop)
+        return "PARTIAL_CLOSE"
+
     def on_quote(self, quote, *, delayed=False, manual=False, close_pct=100.0, atomic=True, liquidation_at=None):
         if manual and (type(close_pct) not in (int, float) or not 10 <= close_pct <= 100):
             raise ValueError("close_pct must be from 10 to 100")
@@ -568,6 +612,9 @@ class Paper:
                 reason = "TAKE_PROFIT"
             elif manual:
                 return self.partial_close(p, now, close_pct, exit_price, sign)
+            elif "tp1_price" in p.keys() and p["tp1_price"] is not None and not p["tp1_hit"] \
+                    and sign * (touch - p["tp1_price"]) >= 0:
+                return self.take_first_profit(p, now, exit_price, sign, stop)
             if reason:
                 funding = p["funding_usd"]
                 if self.has_partials:

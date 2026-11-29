@@ -93,6 +93,10 @@
             <button id="flatten-all" class="button ghost-danger" type="button">Flatten All &amp; Pause</button>
           </div>
           <div id="open-body" class="position-rows"></div>
+          <div id="working-orders" class="working-orders" hidden>
+            <h3 id="working-title" class="subhead">Working Orders</h3>
+            <div id="working-body" class="position-rows"></div>
+          </div>
         </article>
         <article class="card desk-scorecard">
           <div class="card-head"><h2>Track Record</h2></div>
@@ -354,6 +358,16 @@
         <div id="ticket-indicator-points" class="chips"></div>
       </div>
       <form id="ticket-form">
+        <div class="segment entry-switch" role="group" aria-label="Entry type">
+          <button type="button" data-entry="MARKET" aria-pressed="true">Market</button>
+          <button type="button" data-entry="LIMIT" aria-pressed="false">Limit (Pullback)</button>
+          <button type="button" data-entry="STOP_ENTRY" aria-pressed="false">Stop Entry (Breakout)</button>
+        </div>
+        <div id="entry-fields" class="ticket-fields" hidden>
+          <label>Entry Price<input id="ticket-entry" type="number" min="0.000000000001" max="1000000000000" step="any" disabled></label>
+          <label>Expires In<select id="ticket-ttl" disabled><option value="4">4 hours</option><option value="24" selected>24 hours</option><option value="72">72 hours</option><option value="168">7 days</option></select></label>
+        </div>
+        <p id="entry-help" class="meta" hidden></p>
         <div class="segment" role="group" aria-label="Trade sizing mode">
           <button type="button" data-sizing="RISK_PCT" aria-pressed="true">Size by Risk %</button>
           <button type="button" data-sizing="MARGIN_USD" aria-pressed="false">Size by Margin $</button>
@@ -365,6 +379,14 @@
           <label>Stop Loss (Exit if wrong)<input id="ticket-stop" type="number" min="0.000000000001" max="1000000000000" step="any" required></label>
           <label>Take Profit (Exit if right)<input id="ticket-target" type="number" min="0.000000000001" max="1000000000000" step="any" required></label>
         </div>
+        <details id="ticket-scale" class="well scale-exit">
+          <summary>Scaled Exit (TP1 + Auto-Breakeven)</summary>
+          <div class="ticket-fields">
+            <label>TP1 Price<input id="ticket-tp1" type="number" min="0.000000000001" max="1000000000000" step="any" placeholder="Optional"></label>
+            <div><span class="field-label">Take Profit Slice</span><div class="segment" role="group" aria-label="Take profit slice"><button type="button" data-tp1-slice="25" aria-pressed="false">25%</button><button type="button" data-tp1-slice="50" aria-pressed="true">50%</button><button type="button" data-tp1-slice="75" aria-pressed="false">75%</button></div></div>
+          </div>
+          <label class="toggle-row"><input id="ticket-be" class="switch" type="checkbox"><span>Auto-move Stop to Breakeven after TP1</span></label>
+        </details>
         <label id="manual-trail-row" class="ticket-note" hidden>Trailing Stop (%) <input id="manual-trail" type="number" min="0.25" max="25" step="any" placeholder="Optional"></label>
         <label class="ticket-note">Note (optional) <input id="ticket-note" type="text" maxlength="500" placeholder="Add a note"></label>
       </form>

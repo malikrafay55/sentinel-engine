@@ -64,6 +64,32 @@ def note(payload):
     return value
 
 
+TP1_FIELDS = {"tp1_price", "tp1_close_pct", "auto_breakeven_on_tp1"}
+
+
+def tp1_terms(payload, sign, entry, target):
+    """Validate optional TP1 terms. TP1 must sit strictly between the entry and the take profit."""
+    if not TP1_FIELDS & payload.keys() or payload.get("tp1_price") is None:
+        if payload.get("tp1_close_pct") is not None or payload.get("auto_breakeven_on_tp1"):
+            raise ValueError("Set a TP1 price to use a take-profit slice or auto-breakeven.")
+        return None
+    price = number(payload, "tp1_price", None, 1e-12, 1e12)
+    pct = number(payload, "tp1_close_pct", 50, 10, 90)
+    breakeven = payload.get("auto_breakeven_on_tp1", False)
+    if type(breakeven) is not bool:
+        raise ValueError("auto_breakeven_on_tp1 must be true or false")
+    if sign * (price - entry) <= 0 or sign * (target - price) <= 0:
+        raise ValueError("TP1 must be between the entry price and the Take Profit.")
+    return {"tp1_price": float(price), "tp1_close_pct": float(pct), "auto_breakeven_on_tp1": breakeven}
+
+
+def market_tp1(payload, sign, entry, target):
+    """TP1 on a market order or plain approval; trigger and expiry belong to resting orders only."""
+    if {"trigger_price", "ttl_hours"} & payload.keys():
+        raise ValueError("trigger_price and ttl_hours apply to Limit and Stop Entry orders only")
+    return tp1_terms(payload, sign, entry, target)
+
+
 def margin_inputs(payload, defaults, *, key="leverage"):
     leverage = payload.get(key, defaults.get("default_leverage", 1))
     mode = payload.get("margin_mode", defaults.get("margin_mode", "CROSS"))
@@ -112,8 +138,9 @@ def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_posit
         "mode": {"execution_mode", "auto_min_score", "auto_allow_gap_chase", "auto_max_daily_trades",
                  "margin_mode", "default_leverage", "daily_loss_limit_pct", "weekly_loss_limit_pct",
                  "max_same_direction_crypto", "telegram_commands_enabled"},
-        "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode"}, "reject": {"note"}, "close": {"close_pct", "note"},
-        "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note"},
+        "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode",
+                    "order_type", *TP1_FIELDS}, "reject": {"note"}, "close": {"close_pct", "note"},
+        "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note", *TP1_FIELDS},
     }
     if type(payload) is not dict or set(payload) - allowed[action]:
         raise ValueError("JSON object contains unexpected fields")
@@ -211,6 +238,9 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
     sign = 1 if row["direction"] == "LONG" else -1
     if min(sign * (row["ref_price"] - stop), sign * (target - row["ref_price"])) <= 0:
         raise ValueError("stop and target must bracket the reference in the trade direction")
+    if payload.get("order_type", "MARKET") != "MARKET":
+        raise ValueError("Limit and Stop Entry approvals go through the resting order path.")
+    tp1 = market_tp1(payload, sign, row["ref_price"], target)
     requested_margin = None
     if "margin_usd" in payload or leverage > 1:
         limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {}), "max_risk_pct": max_risk_pct}
@@ -240,7 +270,7 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
     audit(db, now, "USER", "PROPOSAL_APPROVED", "proposal", ident, "Manually approved", note=message,
           risk_pct=risk, stop_loss=stop, take_profit=target, margin_mode=margin, leverage=leverage,
           sizing_mode="MARGIN_USD" if requested_margin is not None else "RISK_PCT",
-          requested_margin_usd=requested_margin)
+          requested_margin_usd=requested_margin, tp1=tp1)
     return dict(proposal(db, ident))
 
 
@@ -390,14 +420,20 @@ def modify_position(db, now, ident, payload, paper_config=None):
     breakeven = payload.get("move_to_breakeven", False)
     if type(breakeven) is not bool or (breakeven and "stop_loss" in payload):
         raise ValueError("Choose either a Stop Loss or Move to Breakeven.")
-    if not breakeven and not (changes & payload.keys()):
+    scaling = bool(TP1_FIELDS & payload.keys())
+    if scaling and "tp1_price" not in current.keys():
+        raise ValueError("This database has no scaled exits yet. Restart the engine to migrate it.")
+    if scaling and current["tp1_hit"]:
+        raise Conflict("TP1 has already filled for this trade.")
+    if not breakeven and not scaling and not (changes & payload.keys()):
         raise ValueError("Select a protection change.")
     limits = {**PAPER_LIMIT_DEFAULTS, **(paper_config or {})}
     market = current["market_type"]
     symbol = current["symbol"]
     sign = 1 if current["direction"] == "LONG" else -1
-    disabling = (not breakeven and set(payload) <= {"trailing_stop_pct", "note", "move_to_breakeven"}
-                 and "trailing_stop_pct" in payload and payload["trailing_stop_pct"] is None)
+    disabling = (not breakeven and set(payload) <= {"trailing_stop_pct", "note", "move_to_breakeven", *TP1_FIELDS}
+                 and all(payload.get(key) is None for key in ("trailing_stop_pct", "tp1_price"))
+                 and not payload.get("auto_breakeven_on_tp1"))
     quote = None
     if not disabling:
         if market == "equity_sim":
@@ -431,6 +467,12 @@ def modify_position(db, now, ident, payload, paper_config=None):
             raise ValueError(STOP_LIQUIDATION_ERROR)
     if "take_profit" in payload and sign * (target - touch) <= 0:
         raise ValueError("Take Profit must be on the profit side of the current price.")
+    tp1 = None
+    if scaling:
+        tp1 = tp1_terms(payload, sign, touch if touch is not None else current["entry_price"], target)
+        db.execute("UPDATE paper_positions SET tp1_price=?,tp1_close_pct=?,auto_breakeven_on_tp1=? WHERE id=?",
+                   (tp1 and tp1["tp1_price"], tp1 and tp1["tp1_close_pct"],
+                    int(bool(tp1 and tp1["auto_breakeven_on_tp1"])), ident))
     pct = trailing_pct(payload) if "trailing_stop_pct" in payload else current["trailing_stop_pct"]
     changed_pct = pct != current["trailing_stop_pct"]
     peak = None if pct is None else touch if changed_pct else current["peak_favorable_price"]
@@ -441,7 +483,8 @@ def modify_position(db, now, ident, payload, paper_config=None):
     """, (stop, target, pct, peak, active, ident))
     audit(db, now, "USER", "POSITION_MODIFIED", "position", ident, "Paper position protection updated",
           before={key: current[key] for key in sorted(changes)}, stop_loss=stop, take_profit=target,
-          trailing_stop_pct=pct, move_to_breakeven=breakeven, note=note(payload))
+          trailing_stop_pct=pct, move_to_breakeven=breakeven, note=note(payload),
+          **({"tp1": tp1} if scaling else {}))
     return dict(records(db, "SELECT * FROM paper_positions WHERE id=?", (ident,))[0])
 
 
@@ -450,7 +493,7 @@ MANUAL_FIELDS = {"symbol", "market_type", "direction", "sizing_mode", "risk_pct"
 
 
 def manual_instrument(payload):
-    if type(payload) is not dict or set(payload) - MANUAL_FIELDS:
+    if type(payload) is not dict or set(payload) - MANUAL_FIELDS - {"order_type", *TP1_FIELDS}:
         raise ValueError("JSON object contains unexpected fields")
     return instrument(payload.get("symbol"), payload.get("market_type"))
 
@@ -501,6 +544,9 @@ def submit_manual(db, now, payload, sample, paper_config=None):
         else:
             raise ValueError("Choose Risk % or Margin $, and provide the matching amount.")
         reference = (quote.bid + quote.ask) / 2
+        if payload.get("order_type", "MARKET") != "MARKET":
+            raise ValueError("Limit and Stop Entry orders go through the resting order path.")
+        tp1 = market_tp1(payload, 1 if direction == "LONG" else -1, quote.ask if direction == "LONG" else quote.bid, target)
         _, reason = size_trade(quote, Idea(direction, reference, stop, target, 0, ""),
                                equity, limits, reserved, risk_pct=risk, leverage=leverage,
                                margin_mode=margin, target_margin_usd=requested_margin)
@@ -537,7 +583,7 @@ def submit_manual(db, now, payload, sample, paper_config=None):
         audit(db, now, "USER", "MANUAL_ORDER_SUBMITTED", "proposal", ident, "Discretionary paper order queued",
               symbol=symbol, market_type=market, direction=direction, note=rationale, sizing_mode=sizing,
               requested_margin_usd=requested_margin, risk_pct=risk, leverage=leverage, margin_mode=margin,
-              stop_loss=stop, take_profit=target, trailing_stop_pct=pct)
+              stop_loss=stop, take_profit=target, trailing_stop_pct=pct, tp1=tp1)
         return dict(proposal(db, ident))
 
 
@@ -569,6 +615,9 @@ def start_new_season(db, now, payload):
             raise Conflict("This database has no paper seasons yet. Restart the engine to migrate it.")
         if db.execute("SELECT 1 FROM paper_positions WHERE status='OPEN' LIMIT 1").fetchone():
             raise Conflict("Close every open paper trade before starting a new season.")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='pending_orders'").fetchone() and db.execute(
+                "SELECT 1 FROM pending_orders WHERE status='WORKING' LIMIT 1").fetchone():
+            raise Conflict("Cancel your working Limit and Stop Entry orders before starting a new season.")
         if db.execute("SELECT 1 FROM trade_proposals WHERE status='APPROVED' LIMIT 1").fetchone():
             raise Conflict("An approved order is still queued. Wait for it to fill or expire first.")
         if db.execute("SELECT 1 FROM position_close_requests WHERE status='CLOSE_REQUESTED' LIMIT 1").fetchone():
