@@ -24,9 +24,11 @@
       <div class="global-status">
         <div class="status-capsule" aria-label="Paper desk status">
           <span id="halt-badge" class="status rose" hidden>Halted</span>
+          <button id="watchdog-alerts" class="status rose status-button" type="button" hidden></button>
           <span id="mode-badge" class="status">—</span>
           <span id="stream-badge" class="status syncing" role="status"><span id="stream-text">Syncing</span></span>
         </div>
+        <button id="palette-open" class="clock" type="button" title="Command palette (Ctrl+K)" aria-label="Open command palette" aria-haspopup="dialog">⌘K</button>
         <button id="clock" class="clock" type="button" title="Toggle UTC and PKT" aria-label="Toggle display timezone">UTC</button>
       </div>
     </div>
@@ -76,7 +78,11 @@
             </div>
           </div>
           <div id="equity-chart" class="chart"></div>
-          <p id="curve-meta" class="meta"></p>
+          <div class="curve-foot">
+            <p id="curve-meta" class="meta"></p>
+            <div class="chips bench-toggles" role="group" aria-label="Compare with"><button type="button" data-bench="btc" aria-pressed="false">+ BTC</button><button type="button" data-bench="spy" aria-pressed="false">+ SPY</button><button type="button" data-bench="shadow_radar" aria-pressed="false">+ Raw Radar</button></div>
+          </div>
+          <p id="bench-meta" class="meta" hidden></p>
         </article>
         <section id="market-pulse" class="market-pulse" aria-label="Market pulse"></section>
         <article class="card desk-queue">
@@ -236,6 +242,12 @@
           <div class="card-head"><h2>Audit Log</h2><span id="audit-count" class="meta mono">—</span></div>
           <div class="toolbar"><label class="search"><span class="sr-only">Search audit</span><input id="audit-search" type="search" placeholder="Search audit events" data-search></label><label class="inline-field">Actor <select id="audit-actor"><option value="all">All</option><option value="USER">User</option><option value="SYSTEM">System</option></select></label></div>
           <div id="audit-list" class="feed-list scroll-card"></div>
+        </article>
+        <article class="card s12" id="watchdog-card">
+          <div class="card-head"><h2>System Watchdog &amp; Storage</h2><span id="watchdog-summary" class="meta">—</span></div>
+          <dl class="facts storage-facts"><div><dt>Database</dt><dd id="storage-db" class="mono">—</dd></div><div><dt>Write-ahead log</dt><dd id="storage-wal" class="mono">—</dd></div><div><dt>Free disk</dt><dd id="storage-disk" class="mono">—</dd></div></dl>
+          <div class="table-scroll"><table aria-label="Watchdog incidents"><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>What happened</th><th>Opened</th><th>Resolved</th></tr></thead><tbody id="watchdog-body"></tbody></table></div>
+          <p class="meta">Checked every minute from the local database and disk only. Each problem alerts once on Telegram and clears itself when it recovers.</p>
         </article>
         <article class="card s6">
           <div class="card-head"><h2>Adapter Health</h2><span id="health-summary" class="meta mono">—</span></div>
@@ -555,6 +567,15 @@
       <p id="integration-error" class="meta rose-text" role="status" hidden></p>
       <div class="actions margin-footer"><button id="integration-cancel" class="button" type="button">Cancel</button><button id="integration-save" class="button primary" type="submit">Save Integration</button></div>
     </form>
+  </dialog>
+  <dialog id="command-palette" aria-label="Command palette">
+    <div class="palette-box">
+      <input id="palette-input" type="text" placeholder="Search actions, symbols and trade ideas" autocomplete="off" spellcheck="false"
+        role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list">
+      <p id="palette-context" class="meta" hidden></p>
+      <ul id="palette-list" class="palette-list" role="listbox" aria-label="Results"></ul>
+      <p class="meta palette-hint">Arrow keys to move, Enter to choose, Esc to close.</p>
+    </div>
   </dialog>
   <dialog id="alert-dialog" aria-labelledby="alert-dialog-title">
     <form id="alert-form">

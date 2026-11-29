@@ -20,6 +20,7 @@ from .integrations import (active_symbols, audit_management, credentials_for, ed
 from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .market_intel import cached_market_intel
+from .watchdog import database_path, storage_stats, watchdog_view
 from .orders import cancel_order, is_conditional, order_rows, place_conditional
 from .outcomes import outcome_summary, simulate_calibration
 from .radar_feeds import CORE, CORE_PERPS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote, funding_scanner
@@ -149,6 +150,76 @@ def equity_curve(db, now=None, season_id=None):
         SELECT ts_ms,event_type,balance_usd,equity_usd,drawdown_pct
         FROM curve ORDER BY ts_ms,id
     """, (*params, *params, cutoff, cutoff, *params))
+
+
+BENCH_MAX_POINTS = 400
+
+
+def _thin(points):
+    if len(points) <= BENCH_MAX_POINTS:
+        return points
+    step = len(points) / (BENCH_MAX_POINTS - 1)
+    return [points[round(i * step)] for i in range(BENCH_MAX_POINTS - 1)] + [points[-1]]
+
+
+def benchmark_series(db, start, end):
+    """Raw benchmark data inside [start, end]: BTC closes, SPY session prices, and cumulative shadow R."""
+    fine = end - start <= 2 * 86_400_000
+    interval = "15m" if fine else "1h"
+    bucket = 900_000 if fine else 3_600_000
+    btc = []
+    for choice in dict.fromkeys((interval, "1h")):  # Fall back to hourly bars when 15m ones are missing.
+        btc = db.execute("""
+            SELECT close_ts_ms, close FROM ohlcv_bars WHERE symbol='BTCUSDT' AND interval=? AND is_closed=1
+              AND close_ts_ms BETWEEN ? AND ?
+              AND market_type=(SELECT market_type FROM ohlcv_bars WHERE symbol='BTCUSDT' AND interval=?
+                               ORDER BY market_type='spot' DESC LIMIT 1)
+            ORDER BY close_ts_ms
+        """, (choice, start, end, choice)).fetchall()
+        if len(btc) >= 2:
+            break
+    spy = {}
+    for ts, price in db.execute("""
+        SELECT source_ts_ms, price FROM equity_quotes WHERE symbol='SPY' AND market_state<>'CLOSED'
+          AND source_ts_ms BETWEEN ? AND ? ORDER BY source_ts_ms, id
+    """, (start, end)):
+        spy[ts // bucket] = (ts, price)
+    shadow, total = [], 0.0
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='proposal_outcomes'").fetchone():
+        from .outcomes import SIM_DEFAULTS, _net_r
+
+        for row in records(db, """
+            SELECT ref_price,stop_loss,take_profit,hypothetical_outcome,eval_24h_pct,resolved_ts_ms FROM proposal_outcomes
+            WHERE hypothetical_outcome<>'OPEN' AND resolved_ts_ms BETWEEN ? AND ? ORDER BY resolved_ts_ms, proposal_id
+        """, (start, end)):
+            value = _net_r(row, SIM_DEFAULTS["cost_bps_roundtrip"])
+            if value is not None:
+                total += value
+                shadow.append((row["resolved_ts_ms"], total))
+    return {"btc": list(btc), "spy": sorted(spy.values()), "shadow_radar": shadow}
+
+
+def benchmark_curves(db, equity_points):
+    """Benchmarks rebased to the first equity point so every line starts at the same dollar value.
+
+    BTC and SPY scale with price; the shadow radar adds 1% of starting equity per R (one idea at 1% risk).
+    A series with fewer than 2 real points in the window is an empty list, never filled in.
+    """
+    points = [p for p in equity_points if p.get("ts_ms") is not None and p.get("equity_usd") is not None]
+    empty = {"btc": [], "spy": [], "shadow_radar": []}
+    if not points:
+        return empty
+    start, end, base = points[0]["ts_ms"], points[-1]["ts_ms"], points[0]["equity_usd"]
+    raw = benchmark_series(db, start, end)
+    out = {}
+    for key in ("btc", "spy"):
+        series = [(ts, price) for ts, price in raw[key] if price and price > 0]
+        out[key] = _thin([{"ts_ms": ts, "raw": price, "value": base * price / series[0][1]} for ts, price in series]
+                         ) if len(series) >= 2 else []
+    shadow = raw["shadow_radar"]
+    out["shadow_radar"] = _thin([{"ts_ms": ts, "raw": r, "value": base * (1 + .01 * (r - shadow[0][1]))}
+                                 for ts, r in shadow]) if len(shadow) >= 2 else []
+    return out
 
 
 def trade_shape(db):
@@ -309,6 +380,12 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     alerts = alert_rows(db)
     if alerts is not None:
         dashboard["price_alerts"] = alerts
+    view = watchdog_view(db)
+    if view is not None:
+        dashboard["watchdog"] = view
+        path = database_path(db)
+        dashboard["storage_stats"] = storage_stats(path) if path else None
+        dashboard["benchmarks"] = benchmark_curves(db, dashboard["equity_curve"])
     funding = funding_scanner(db, now)
     if funding is not None:
         dashboard["funding_scanner"] = funding
