@@ -690,6 +690,8 @@ function renderManage() {
   $("manage-pnl").className="mono "+tone(p?.unrealized_pnl_usd);
   text("manage-margin",p ? (p.market_type==="perp" ? marginName(p.margin_mode)+" · "+p.leverage+"x" : "1x") : "—");
   text("manage-liq",price(p?.liquidation_price));
+  if (p) setChart("manage", p.symbol, p.market_type, bracketLevels(p.entry_price, $("manage-stop").valueAsNumber,
+    $("manage-target").valueAsNumber, p.leverage > 1 ? p.liquidation_price : null));
   $("manage-save").disabled=!p || busy || !Object.keys(protectionChanges()).length;
   $("manage-breakeven").disabled=!p || busy || !executable || sign*(touch-breakeven)<=0;
   $("manage-breakeven").title=!executable || sign*(touch-breakeven)<=0 ? "Price must be in profit first." : "";
@@ -1324,6 +1326,174 @@ function ticketEstimate(p, payload, quote, limits, open, equity) {
     stopBeyondLiquidation: liquidation !== null && sign * (payload.stop_loss - liquidation) <= 0 };
 }
 
+// Phase 14C: pure-SVG candles with live bracket lines. No chart library.
+const CHART_COLORS = {up:"#6EE7A0", down:"#F47174", ema:"#B18CFE", entry:"#F4F4F6", target:"#6EE7A0",
+  stop:"#F47174", liq:"#EAE095", grid:"#1E1E24", text:"#8E8E98"};
+const CHART_OUTLIER = 0.25;
+const chartData = new Map();
+const chartView = {ticket:{interval:"15m", key:"", levels:[]}, manage:{interval:"15m", key:"", levels:[]}};
+
+function chartKey(symbol, market, interval) {
+  return symbol + "|" + market + "|" + interval;
+}
+
+function loadCandles(symbol, market, interval) {
+  const key = chartKey(symbol, market, interval);
+  const known = chartData.get(key);
+  if (known && (known.loading || Date.now() - known.at < 60000)) return known;
+  const entry = {loading:true, at:Date.now(), candles:null, positioning:known?.positioning ?? null};
+  chartData.set(key, entry);
+  const query = new URLSearchParams({symbol, market_type:market, interval});
+  fetch("/api/candles?" + query).then(r => r.json()).then(body => {
+    entry.candles = body;
+  }).catch(() => { entry.candles = {available:false, reason:"Chart data unavailable."}; })
+    .finally(() => { entry.loading = false; refreshCharts(); });
+  if (market === "perp") {
+    fetch("/api/positioning?" + new URLSearchParams({symbol})).then(r => r.json())
+      .then(body => { entry.positioning = body; }).catch(() => { entry.positioning = {available:false}; })
+      .finally(refreshCharts);
+  }
+  return entry;
+}
+
+function refreshCharts() {
+  for (const scope of ["ticket","manage"]) {
+    const view = chartView[scope];
+    if (view.key && $(scope === "ticket" ? "order-ticket" : "manage-position-drawer").open) drawCandles(scope);
+  }
+}
+
+function setChart(scope, symbol, market, levels) {
+  const view = chartView[scope];
+  const wrap = $(scope + "-chart-wrap");
+  const valid = typeof symbol === "string" && symbol && ["perp","spot","equity_sim"].includes(market);
+  wrap.hidden = !valid;
+  if (!valid) { view.key = ""; return; }
+  view.symbol = symbol;
+  view.market = market;
+  view.levels = levels.filter(level => Number.isFinite(level.value) && level.value > 0);
+  view.key = chartKey(symbol, market, view.interval);
+  loadCandles(symbol, market, view.interval);
+  drawCandles(scope);
+}
+
+function crowdText(info) {
+  if (!info?.available) return "";
+  const parts = [];
+  if (Number.isFinite(info.oi_change_24h_pct)) parts.push("Open interest " + percent(info.oi_change_24h_pct, true) + " in 24h");
+  if (Number.isFinite(info.long_account_pct)) parts.push(number(info.long_account_pct, 0) + "% of accounts long ("
+    + info.crowding_label + ")");
+  return parts.join(", ");
+}
+
+function chartDomain(candles, levels) {
+  let lo = Math.min(...candles.map(c => c.l));
+  let hi = Math.max(...candles.map(c => c.h));
+  const last = candles.at(-1).c;
+  for (const level of levels) {
+    if (Math.abs(level.value / last - 1) <= CHART_OUTLIER) {
+      lo = Math.min(lo, level.value);
+      hi = Math.max(hi, level.value);
+    }
+  }
+  const pad = Math.max((hi - lo) * 0.06, last * 0.0005);
+  return [lo - pad, hi + pad];
+}
+
+function drawCandles(scope) {
+  const view = chartView[scope];
+  const entry = chartData.get(view.key);
+  const root = $(scope + "-chart");
+  selected(`[data-chart-scope="${scope}"]`, "chartInterval", view.interval);
+  const crowd = crowdText(entry?.positioning);
+  $(scope + "-crowd").hidden = !crowd;
+  $(scope + "-crowd").textContent = crowd;
+  $(scope + "-crowd").classList.toggle("amber-text", /Crowded/.test(entry?.positioning?.crowding_label ?? ""));
+  const data = entry?.candles;
+  const trend = $(scope + "-trend");
+  if (!data || !data.available || !list(data.candles).length) {
+    trend.textContent = "";
+    root.replaceChildren(el("p", "meta chart-empty", entry?.loading || !data ? "Loading chart…" : data.reason ?? "Chart data unavailable."));
+    return;
+  }
+  trend.textContent = data.trend_label + (data.is_delayed ? " (delayed)" : "");
+  trend.className = "trend-label " + (data.trend_label === "Uptrend" ? "green-text" : data.trend_label === "Downtrend" ? "rose-text" : "");
+  const candles = data.candles.slice(-50);
+  const ema21 = list(data.ema21_series).slice(-candles.length);
+  const W = Math.max(240, Math.round(root.clientWidth || 600)), H = Math.max(80, Math.round(root.clientHeight || 120));
+  const right = 92, top = 8, bottom = 6;
+  const plotW = W - right;
+  const [lo, hi] = chartDomain(candles, view.levels);
+  const y = value => top + (hi - value) / (hi - lo) * (H - top - bottom);
+  const step = plotW / candles.length;
+  const body = Math.max(1.5, step * 0.62);
+  const svg = svgNode("svg", {viewBox:`0 0 ${W} ${H}`, width:W, height:H, role:"img",
+    "aria-label":view.symbol + " " + view.interval + " candles, " + data.trend_label});
+  for (let i = 1; i < 4; i++) {
+    const gy = top + i * (H - top - bottom) / 4;
+    svg.append(svgNode("line", {x1:0, x2:plotW, y1:gy, y2:gy, stroke:CHART_COLORS.grid, "stroke-width":1}));
+  }
+  candles.forEach((c, i) => {
+    const x = i * step + step / 2;
+    const color = c.c >= c.o ? CHART_COLORS.up : CHART_COLORS.down;
+    svg.append(svgNode("line", {x1:x, x2:x, y1:y(c.h), y2:y(c.l), stroke:color, "stroke-width":1}));
+    const top_ = y(Math.max(c.o, c.c));
+    svg.append(svgNode("rect", {x:x - body / 2, y:top_, width:body, height:Math.max(1, y(Math.min(c.o, c.c)) - top_), fill:color}));
+  });
+  const points = ema21.map((value, i) => Number.isFinite(value) ? `${i * step + step / 2},${y(value)}` : null).filter(Boolean);
+  if (points.length > 1) svg.append(svgNode("polyline", {points:points.join(" "), fill:"none", stroke:CHART_COLORS.ema,
+    "stroke-width":1.2, opacity:.85}));
+  const last = candles.at(-1).c;
+  const lines = view.levels.map(level => ({...level, outside:level.value > hi || level.value < lo,
+    y:Math.min(H - bottom, Math.max(top, y(level.value)))})).sort((a, b) => a.y - b.y);
+  // Keep price tags readable when levels sit close together; the dashed lines stay exact.
+  lines.forEach((line, i) => { line.tag = Math.max(line.y, i ? lines[i - 1].tag + 15 : 7); });
+  const overflow = lines.length ? lines.at(-1).tag - (H - 7) : 0;
+  if (overflow > 0) lines.forEach(line => { line.tag -= overflow; });
+  for (const line of lines) {
+    const color = CHART_COLORS[line.kind];
+    svg.append(svgNode("line", {x1:0, x2:plotW, y1:line.y, y2:line.y, stroke:color, "stroke-width":1,
+      "stroke-dasharray":"4 4", opacity:line.outside ? .5 : .9}));
+    svg.append(svgNode("rect", {x:plotW + 3, y:line.tag - 7, width:right - 5, height:14, rx:3, fill:"#0C0C0F",
+      stroke:color, "stroke-width":.8}));
+    const arrow = line.outside ? (line.value > hi ? "▲ " : "▼ ") : "";
+    svg.append(svgNode("text", {x:plotW + 3 + (right - 5) / 2, y:line.tag + 3.5, "text-anchor":"middle", fill:color,
+      "font-size":9}, arrow + line.label + " " + price(line.value)));
+  }
+  const readoutBox = svgNode("rect", {x:2, y:3, height:15, width:0, rx:3, fill:"#0C0C0FE6", visibility:"hidden"});
+  const readout = svgNode("text", {x:6, y:14, fill:CHART_COLORS.entry, "font-size":10, class:"chart-readout"});
+  const cursor = svgNode("line", {x1:0, x2:0, y1:top, y2:H - bottom, stroke:"#3a3a44", "stroke-width":1, visibility:"hidden"});
+  svg.append(cursor, readoutBox, readout);
+  const show = event => {
+    const box = svg.getBoundingClientRect();
+    const point = event.touches?.[0] ?? event;
+    const index = Math.max(0, Math.min(candles.length - 1, Math.floor((point.clientX - box.left) / box.width * W / step)));
+    const c = candles[index];
+    cursor.setAttribute("x1", index * step + step / 2);
+    cursor.setAttribute("x2", index * step + step / 2);
+    cursor.setAttribute("visibility", "visible");
+    readout.textContent = stamp(c.t) + "  O " + price(c.o) + "  H " + price(c.h) + "  L " + price(c.l) + "  C " + price(c.c);
+    readoutBox.setAttribute("width", Math.min(plotW - 4, readout.getComputedTextLength() + 8));
+    readoutBox.setAttribute("visibility", "visible");
+  };
+  const hide = () => {
+    cursor.setAttribute("visibility", "hidden");
+    readoutBox.setAttribute("visibility", "hidden");
+    readout.textContent = "";
+  };
+  svg.addEventListener("mousemove", show);
+  svg.addEventListener("touchmove", show, {passive:true});
+  svg.addEventListener("mouseleave", hide);
+  svg.addEventListener("touchend", hide);
+  root.replaceChildren(svg);
+  root.title = "Last " + price(last) + ". Lines more than 25% from the last price are pinned to the edge with an arrow.";
+}
+
+function bracketLevels(entry, stop, target, liquidation) {
+  return [{kind:"target", label:"TP", value:target}, {kind:"entry", label:"Entry", value:entry},
+    {kind:"stop", label:"SL", value:stop}, {kind:"liq", label:"Liq", value:liquidation}];
+}
+
 function sameDirectionCount(p, open) {
   return ["spot","perp"].includes(p?.market_type)
     ? open.filter(row => ["spot","perp"].includes(row.market_type) && row.direction === p.direction).length : 0;
@@ -1418,6 +1588,8 @@ function renderTicket() {
   $("ticket-liquidation").classList.toggle("rose-text", Boolean(guard.stopBeyondLiquidation));
   text("ticket-fees", usd(estimate.fees));
   text("ticket-binding", estimate.binding ?? "—");
+  const liquidation = isPerp && lever > 1 ? (estimate.liquidation ?? guard.liquidation) : null;
+  setChart("ticket", p.symbol, p.market_type, bracketLevels(p.ref_price, stop_loss, take_profit, liquidation));
   const remaining = p.expires_ts_ms - now;
   const equityQuote = p.market_type === "equity_sim" &&
     (manual ? reference : list(snapshot.equity_tape).find(row => row.symbol === p.symbol));
@@ -2640,6 +2812,15 @@ $("pref-notification").addEventListener("change",async event=>{
   } catch {
     savePreferences({notification:false});
     notify("Browser notifications unavailable",true);
+  }
+});
+for (const button of nodes("[data-chart-interval]")) button.addEventListener("click",()=>{
+  const view = chartView[button.dataset.chartScope];
+  view.interval = button.dataset.chartInterval;
+  if (view.symbol) {
+    view.key = chartKey(view.symbol, view.market, view.interval);
+    loadCandles(view.symbol, view.market, view.interval);
+    drawCandles(button.dataset.chartScope);
   }
 });
 for (const button of nodes("[data-calibration]")) button.addEventListener("click",()=>{

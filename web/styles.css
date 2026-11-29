@@ -423,3 +423,17 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .button.ghost-danger { background:transparent; border:1px solid #f4717455; color:var(--coral); justify-self:start; }
 .button.ghost-danger:hover:not(:disabled) { background:#f4717414; }
 #settings-flatten { margin-top:10px; }
+
+/* Phase 14C in-ticket chart */
+.chart-wrap { height:165px; background:#0C0C0F; border-radius:14px; padding:8px 10px 6px; display:flex; flex-direction:column; gap:3px; box-shadow:inset 0 0 0 1px #1c1c22; }
+.chart-wrap[hidden] { display:none; }
+.chart-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:24px; }
+.chart-head .segment button { min-height:20px; padding:2px 8px; }
+.trend-label { font-size:11px; color:var(--muted); }
+.crowd-line { margin:0; font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.candle-chart { flex:1; min-height:0; position:relative; }
+.candle-chart svg { width:100%; height:100%; display:block; cursor:crosshair; }
+.candle-chart text { font-family:var(--mono); }
+.chart-empty { display:grid; place-items:center; height:100%; margin:0; }
+#ticket-chart-wrap { margin-bottom:10px; }
+#manage-chart-wrap { margin-bottom:10px; }
