@@ -389,3 +389,24 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .trim-history { padding:0; margin:6px 0 0; list-style:none; }
 .trim-history li { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; padding:5px 0; }
 .market-trade { padding:3px 8px; min-height:26px; font-size:11px; }
+
+/* Phase 13C journal */
+.link-button { background:none; border:0; padding:0; min-height:0; color:var(--lavender); cursor:pointer; text-align:left; font-size:inherit; }
+.link-button:hover { text-decoration:underline; }
+.link-button:focus-visible { outline:2px solid var(--lavender); outline-offset:2px; }
+.quality-facts { margin-top:8px; }
+.quality-facts dd small { display:block; margin:2px 0 0; }
+.readiness-table { width:100%; margin-top:6px; }
+.readiness-table td:last-child { overflow-wrap:anywhere; }
+.review-cell { max-width:220px; overflow-wrap:anywhere; }
+#trade-review { width:min(480px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; }
+#trade-review .facts { margin:8px 0; }
+#trade-review label[for="review-note"] { display:block; margin-top:10px; }
+#trade-review #review-note { width:100%; margin-top:4px; }
+.review-tags { margin-top:10px; }
+.review-tags legend { color:var(--muted); font-size:12px; margin-bottom:6px; }
+.review-tag-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 12px; }
+.review-tag-list label { display:flex; align-items:center; gap:7px; }
+.review-tag-list label:has(input:disabled) { color:var(--muted); }
+.calibration-switch { flex-wrap:nowrap; overflow-x:auto; max-width:100%; scrollbar-width:none; }
+.calibration-switch button { white-space:nowrap; }

@@ -21,6 +21,7 @@ from .polling import normalize_news
 from .radar_feeds import (CORE, DEFAULT_MOVER_EXCLUSIONS, FEED_ERRORS, fetch_equity, fetch_live_perp_quote,
                           fetch_open_perp, fetch_perp_prices, local_date, mover_threshold, save_equity)
 from .sec import Directory, FILINGS, filing_entry, filing_index_items, ticker_directory
+from .journal import fill_telemetry, has_journal, record_fill_telemetry
 from .signal_rules import TECHNICAL_KEYS, default_rules, indicators, score_breakdown
 from .strategies.base import Idea
 
@@ -778,11 +779,13 @@ class Radar:
                 reason = signal[1] or result
                 if result == "EXECUTED":
                     filled, = records(self.db, """
-                        SELECT id,margin_mode,leverage,margin_used_usd,liquidation_price
+                        SELECT id,margin_mode,leverage,margin_used_usd,liquidation_price,entry_price
                         FROM paper_positions WHERE signal_id=?
                     """, (signal[0],))
                     position = filled["id"]
-                    margin_details.update({key: filled[key] for key in filled.keys() if key != "id"})
+                    margin_details.update({key: filled[key] for key in filled.keys() if key not in {"id", "entry_price"}})
+                    if has_journal(self.db):
+                        record_fill_telemetry(self.db, position, fill_telemetry(row, filled["entry_price"], meta, now))
             else:
                 reason = "SIGNAL_ALREADY_PROCESSED"
         elif quote:
