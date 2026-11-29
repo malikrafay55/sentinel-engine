@@ -535,3 +535,8 @@ dialog p { white-space:pre-line; color:var(--muted); }
 }
 .quartile .num { text-align:left; }
 .graduation-head a.button { text-decoration:none; }
+
+/* Phase 17 execution realism */
+.realism-strip { display:grid; gap:4px; margin-top:10px; padding-top:10px; border-top:1px solid #1D1D22; font-size:12px; }
+.fidelity-facts { grid-template-columns:repeat(4, minmax(0, 1fr)); }
+@media (max-width: 760px) { .fidelity-facts { grid-template-columns:repeat(2, minmax(0, 1fr)); } }

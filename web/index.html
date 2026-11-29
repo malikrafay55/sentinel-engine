@@ -189,6 +189,17 @@
     <section id="view-journal" class="workspace" role="tabpanel" aria-labelledby="tab-journal" hidden>
       <div class="page-head"><h1>Journal</h1><a id="weekly-review" class="button" href="/api/export/weekly-review?days=7" download>Weekly Review (.md)</a></div>
       <div class="bento">
+        <article class="card s12" id="fidelity-card" hidden>
+          <div class="card-head"><h2>Sim vs. Exchange Demo Fidelity &amp; Sync Status</h2><button id="reconcile-run" class="button" type="button">Check Sync Now</button></div>
+          <dl class="facts fidelity-facts">
+            <div><dt>Mirrored Orders</dt><dd id="fidelity-count" class="mono">—</dd></div>
+            <div><dt>Demo Mirror Success</dt><dd id="fidelity-success" class="mono">—</dd></div>
+            <div><dt>Avg Sim vs. Demo Drift</dt><dd id="fidelity-drift" class="mono">—</dd></div>
+            <div><dt>Avg Venue Latency</dt><dd id="fidelity-latency" class="mono">—</dd></div>
+          </dl>
+          <div class="table-scroll"><table aria-label="Venue sync status"><thead><tr><th>Venue</th><th>Status</th><th>Last Check</th><th class="num">Local vs Venue Open</th><th class="num">Orphans Cleaned</th><th>Summary</th></tr></thead><tbody id="sync-body"></tbody></table></div>
+          <p id="sync-message" class="meta" role="status"></p>
+        </article>
         <article class="card s12" id="graduation-card" hidden>
           <div class="card-head"><h2>Live-Capital Graduation Gate</h2><span id="graduation-status" class="meta">—</span></div>
           <div class="graduation-head">
@@ -309,6 +320,12 @@
                 <div class="form-row"><label for="max-same-direction">Max Same-Direction Crypto Trades (1–3)</label><input id="max-same-direction" type="number" required min="1" max="3" step="1"></div>
               </div>
               <p id="loss-limit-help" class="meta">Loss limits pause new entries when equity falls that far below its level at 00:00 UTC (daily) or Monday 00:00 UTC (weekly). Exits keep running. 0 turns a limit off. Each limit trips once per period, so resuming keeps you in control until the next period.</p>
+              <div id="realism-fields" class="form-grid learning-fields" hidden>
+                <div class="form-row"><span class="field-label">Execution Realism &amp; Demo Mirroring</span><div class="segment" role="group" aria-label="Venue mirroring"><button type="button" data-mirror-mode="SIM_ONLY" aria-pressed="true">Local Simulator Only</button><button type="button" data-mirror-mode="SHADOW_MIRROR" aria-pressed="false">Mirror to Demo Venues</button></div><small class="meta">Mirroring copies each paper trade, with its stop and target, to the enabled demo or paper accounts. The local simulator stays the record.</small></div>
+                <label class="toggle-row"><input id="realism-autopause" class="switch" type="checkbox"><span>Auto-Pause Desk on Sync Drift<small class="meta">Pauses new entries when a demo venue holds a position Sentinel does not, or one it cannot protect.</small></span></label>
+                <div class="form-row"><label for="realism-depth">Max Order-Book Slippage (bps, 5–200)</label><input id="realism-depth" type="number" min="5" max="200" step="0.5" required></div>
+                <div class="form-row"><label for="realism-divergence">Max Venue Price Divergence (%, 0.1–5.0)</label><input id="realism-divergence" type="number" min="0.1" max="5" step="0.05" required></div>
+              </div>
               <div id="learning-fields" class="form-grid learning-fields">
                 <label class="toggle-row"><input id="learning-enabled" class="switch" type="checkbox"><span>Enable Self-Improving Auto Mode<small class="meta">Learns small, bounded adjustments from closed paper trades and keeps them only if they beat the current settings on newer trades. Losing changes roll back automatically.</small></span></label>
                 <div class="form-row"><span class="field-label">How Learned Updates Apply</span><div class="segment" role="group" aria-label="How learned updates apply"><button type="button" data-learning-mode="ADVISORY" aria-pressed="true">Ask Me First</button><button type="button" data-learning-mode="AUTO_APPLY" aria-pressed="false">Apply Automatically</button></div></div>
@@ -350,6 +367,7 @@
             <button type="button" data-integration-filter="ai">AI Headline Filter</button>
             <button type="button" data-integration-filter="stocks">Stock Watchlist</button>
             <button type="button" data-integration-filter="muted">Muted Movers</button>
+            <button type="button" data-integration-filter="venues">Demo Venues</button>
           </div>
           <div id="integration-list" class="settings-list"></div>
           <label class="toggle-row telegram-commands"><input id="telegram-commands" class="switch" type="checkbox" disabled><span>Enable Safe Telegram Commands (/status, /open, /pending, /pause)<small class="meta">Lets your Telegram chat read the desk and pause new entries. Trade approvals, orders and AUTO stay on this dashboard only. Needs the Telegram integration with a numeric chat ID.</small></span></label>
@@ -476,6 +494,11 @@
           <div><dt>Est. Fees (entry + stop)</dt><dd id="ticket-fees" class="mono">—</dd></div>
           <div><dt>Size Limited By</dt><dd id="ticket-binding">—</dd></div>
         </dl>
+        <div id="ticket-realism" class="realism-strip" hidden>
+          <span id="realism-slippage" class="meta"></span>
+          <span id="realism-sanity" class="meta"></span>
+          <span id="realism-precision" class="meta"></span>
+        </div>
         <p class="meta">Paper estimate using a 0.5% maintenance margin. Prices, available size, and losses in a gap can differ from this estimate.</p>
       </div>
       <p id="ticket-message" class="meta" role="status"></p>
@@ -586,6 +609,8 @@
             <option value="telegram">Telegram</option>
             <option value="sec_edgar">SEC EDGAR</option>
             <option value="llm_provider">AI Headline Filter</option>
+            <option value="binance_demo">Binance Demo Trading</option>
+            <option value="alpaca_paper">Alpaca Paper Trading</option>
           </select>
         </label>
         <label class="form-row">Display name <input id="integration-name" maxlength="80" required></label>
@@ -600,6 +625,8 @@
         <label id="integration-key-row" class="form-row" hidden>API Key <input id="integration-key" type="password" autocomplete="new-password" maxlength="512"></label>
         <label id="integration-cap-row" class="form-row" hidden>Max Calls / Hour <input id="integration-cap" type="number" min="1" max="60" step="1"></label>
         <label id="integration-local-row" class="toggle-row" hidden><input id="integration-local" type="checkbox" class="switch">Allow Local Gateway</label>
+        <label id="integration-venuekey-row" class="form-row" hidden>API Key <input id="integration-venuekey" type="password" autocomplete="new-password" maxlength="256"></label>
+        <label id="integration-venuesecret-row" class="form-row" hidden>API Secret <input id="integration-venuesecret" type="password" autocomplete="new-password" maxlength="256"></label>
         <label id="integration-enabled-row" class="toggle-row" hidden><input id="integration-enabled" type="checkbox" class="switch">Enable headline filter</label>
       </div>
       <p id="integration-editor-help" class="meta"></p>

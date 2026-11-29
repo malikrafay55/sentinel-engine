@@ -848,6 +848,66 @@ const STATUS_NAMES = {PROPOSED:"Waiting for you", ACTIVE:"Active", SUPERSEDED:"R
 const GRAD_STATUS = {READY_FOR_LIVE_REVIEW:["Ready for Live Review", "green-text"], PROVING_IN_PROGRESS:["Proving in Progress", "lavender-text"],
   FAILED_CRITERIA:["Failed Criteria", "rose-text"]};
 
+let mirrorMode = "SIM_ONLY";
+
+function syncRealismInputs(state) {
+  $("realism-fields").hidden = !("venue_mirror_mode" in state);
+  if (!("venue_mirror_mode" in state)) return;
+  mirrorMode = state.venue_mirror_mode;
+  selected("[data-mirror-mode]", "mirrorMode", mirrorMode);
+  $("realism-autopause").checked = Boolean(state.reconcile_auto_pause_on_drift);
+  $("realism-depth").value = state.max_depth_slippage_bps;
+  $("realism-divergence").value = state.max_venue_divergence_pct;
+}
+
+function realismDirty(state) {
+  return "venue_mirror_mode" in state && (mirrorMode !== state.venue_mirror_mode
+    || $("realism-autopause").checked !== state.reconcile_auto_pause_on_drift
+    || $("realism-depth").valueAsNumber !== state.max_depth_slippage_bps
+    || $("realism-divergence").valueAsNumber !== state.max_venue_divergence_pct);
+}
+
+function realismPayload() {
+  return {venue_mirror_mode:mirrorMode, reconcile_auto_pause_on_drift:$("realism-autopause").checked,
+    max_depth_slippage_bps:$("realism-depth").valueAsNumber, max_venue_divergence_pct:$("realism-divergence").valueAsNumber};
+}
+
+const SYNC_STATUS = {OK:["In Sync","green-text"], REPAIRED:["Repaired","green-text"], DRIFT_DETECTED:["Drift Detected","rose-text"],
+  ERROR:["Could not check","amber-text"]};
+
+function renderFidelity() {
+  const view = snapshot.reconciliation;
+  $("fidelity-card").hidden = !view;
+  if (!view) return;
+  const fidelity = view.venue_fidelity ?? {};
+  text("fidelity-count", number(fidelity.mirrored_count ?? 0, 0));
+  text("fidelity-success", percent(fidelity.success_rate_pct));
+  text("fidelity-drift", fidelity.avg_sim_vs_venue_bps == null ? "—" : number(fidelity.avg_sim_vs_venue_bps, 1, true) + " bps");
+  text("fidelity-latency", fidelity.avg_latency_ms == null ? "—" : number(fidelity.avg_latency_ms, 0) + " ms");
+  const venues = [["binance_demo", "Binance Demo"], ["alpaca_paper", "Alpaca Paper"]];
+  table("sync-body", venues.map(([key, name]) => ({key, name, run:view.last_run_by_venue?.[key]})), row => {
+    const [label, tone_] = view.mode !== "SHADOW_MIRROR" ? ["Sim Only", "meta"] : row.run ? SYNC_STATUS[row.run.status] : ["Not checked yet", "meta"];
+    return [row.name, [label, tone_], [row.run ? stamp(row.run.ts_ms) : "—", "mono"],
+      [row.run ? row.run.local_open_count + " vs " + row.run.venue_open_count : "—", "num"],
+      [row.run ? number(row.run.orphaned_orders_cancelled, 0) : "—", "num"], row.run?.summary ?? ""];
+  }, 6, "");
+  $("reconcile-run").disabled = view.mode !== "SHADOW_MIRROR";
+}
+
+async function runReconcile() {
+  $("reconcile-run").disabled = true;
+  text("sync-message", "Checking…");
+  try {
+    const result = await post("/api/reconcile/run", {});
+    text("sync-message", result.message ?? result.runs.map(run => run.venue.replace("_", " ") + ": " + run.summary).join(". "));
+    await refresh();
+  } catch (error) {
+    text("sync-message", error.message);
+  } finally {
+    renderFidelity();
+  }
+}
+
 function syncLearningInputs(state) {
   $("learning-fields").hidden = !("auto_self_improve_enabled" in state);
   if (!("auto_self_improve_enabled" in state)) return;
@@ -1678,6 +1738,71 @@ function updateManualInstrument() {
   renderTicket();
 }
 
+// Phase 17: execution realism strip (book slippage, second-venue price, exchange precision).
+let ticketRealism = {key:null, data:null, loadedAt:0, loading:false};
+
+async function loadRealism(symbol, market) {
+  const key = symbol + "|" + market;
+  if (ticketRealism.loading || (ticketRealism.key === key && Date.now() - ticketRealism.loadedAt < 10000)) return;
+  ticketRealism = {...ticketRealism, key, loading:true};
+  try {
+    const response = await fetch("/api/quote?" + new URLSearchParams({symbol, market_type:market}),
+      {cache:"no-store", signal:AbortSignal.timeout(6500)});
+    const body = await response.json();
+    ticketRealism = {key, data:response.ok ? body : null, loadedAt:Date.now(), loading:false};
+  } catch {
+    ticketRealism = {key, data:null, loadedAt:Date.now(), loading:false};
+  }
+  if ($("order-ticket").open) renderTicket();
+}
+
+function walkBook(levels, qty) {
+  let left = qty, cost = 0;
+  for (const [priceLevel, size] of levels) {
+    const take = Math.min(left, size);
+    cost += take * priceLevel;
+    left -= take;
+    if (left <= 1e-12) return cost / qty;
+  }
+  return null;
+}
+
+function renderRealism(p, estimate, manual) {
+  const strip = $("ticket-realism");
+  const crypto = p && (p.market_type === "perp" || p.market_type === "spot");
+  strip.hidden = !crypto;
+  if (!crypto) return;
+  const data = manual?.quote?.limits ? manual.quote : (ticketRealism.key === p.symbol + "|" + p.market_type ? ticketRealism.data : null);
+  if (!manual?.quote?.limits) loadRealism(p.symbol, p.market_type);
+  if (!data?.limits) {
+    strip.hidden = true;
+    return;
+  }
+  const depth = data.depth_preview, sanity = data.sanity, limits = data.limits;
+  const buy = p.direction !== "SHORT";
+  let slippage = null;
+  if (depth?.asks && Number.isFinite(estimate.qty) && estimate.qty > 0) {
+    const levels = buy ? depth.asks : depth.bids;
+    const vwap = walkBook(levels, estimate.qty);
+    const top = levels[0]?.[0];
+    slippage = vwap && top ? (buy ? 1 : -1) * (vwap - top) / top * 10000 : Infinity;
+  }
+  const tooDeep = slippage !== null && slippage > limits.max_depth_slippage_bps;
+  text("realism-slippage", slippage === null ? "Est. book slippage: N/A" : !Number.isFinite(slippage)
+    ? "Est. book slippage: order is larger than the 20-level book" : "Est. book slippage: ~" + number(slippage, 1) + " bps"
+    + (tooDeep ? " (over your " + number(limits.max_depth_slippage_bps, 0) + " bps limit)" : ""));
+  $("realism-slippage").classList.toggle("rose-text", tooDeep || (slippage !== null && !Number.isFinite(slippage)));
+  const diverged = sanity?.status === "DIVERGED";
+  text("realism-sanity", !sanity || sanity.status === "UNAVAILABLE" ? "Price cross-check: N/A (no second venue lists it)"
+    : "Price cross-check: " + (diverged ? "Diverged " : "OK (") + percent(sanity.divergence_pct, false)
+      + " vs " + sanity.secondary_venue + (diverged ? ", entry will be blocked" : ")"));
+  $("realism-sanity").classList.toggle("rose-text", diverged);
+  const below = depth?.min_notional && Number.isFinite(estimate.notional) && estimate.notional < depth.min_notional;
+  text("realism-precision", depth?.step_size ? "Exchange precision: step " + depth.step_size + ", min $"
+    + number(depth.min_notional, 2) + (below ? " (this order is below the exchange minimum)" : "") : "Exchange precision: not cached yet");
+  $("realism-precision").classList.toggle("amber-text", Boolean(below));
+}
+
 async function fetchTicketPrice(interactive=true) {
   const draft=manualOrder;
   if (!draft?.symbol || draft.loading || draft.busy) return;
@@ -2130,6 +2255,7 @@ function renderTicket() {
   $("ticket-liquidation").classList.toggle("rose-text", Boolean(guard.stopBeyondLiquidation));
   text("ticket-fees", usd(estimate.fees));
   text("ticket-binding", estimate.binding ?? "—");
+  renderRealism(p, estimate, manual);
   const liquidation = isPerp && lever > 1 ? (estimate.liquidation ?? guard.liquidation) : null;
   setChart("ticket", p.symbol, p.market_type, bracketLevels(resting ? live.ref_price : p.ref_price, stop_loss, take_profit,
     liquidation, {trigger:resting ? entryPrice : NaN, tp1:$("ticket-tp1").valueAsNumber}));
@@ -2893,6 +3019,7 @@ function renderJournal() {
   ], 8, "Collecting 24h data…");
   renderAudit();
   renderWatchdog();
+  renderFidelity();
   renderGraduation();
   renderLearning();
   renderAttribution();
@@ -2946,6 +3073,7 @@ function syncEngineInputs() {
   $("max-auto").value = state.auto_max_daily_trades;
   $("gap-chase").checked = state.auto_allow_gap_chase;
   syncLearningInputs(state);
+  syncRealismInputs(state);
   $("playbook-fields").hidden = !("risk_off_scale_factor" in state);
   if ("risk_off_scale_factor" in state) {
     $("risk-scaling").checked = state.regime_risk_scaling_enabled;
@@ -3051,7 +3179,9 @@ const integrationKinds = {
   telegram:["Telegram","alerts"], webhook:["Webhook","alerts"],
   equity_watchlist:["Stock Watchlist","stocks"], mover_exclude:["Muted Mover","muted"],
   llm_provider:["Optional AI","ai"],
+  binance_demo:["Binance Demo","venues"], alpaca_paper:["Alpaca Paper","venues"],
 };
+const VENUE_KINDS=["binance_demo","alpaca_paper"];
 const indicatorGroups = [
   ["Momentum & Volume",["momentum","volume"]], ["Volatility & Stops",["volatility"]],
   ["Market Mood",["macro"]], ["News & Filings",["catalyst"]], ["Safety Guards",["risk_guard"]],
@@ -3109,8 +3239,10 @@ function renderIntegrations() {
     const header=el("div","head-group");
     header.append(el("strong","",row.name),badge(integrationKinds[row.kind]?.[0] || row.kind),el("span","status "+tone,status));
     info.append(header);
-    const detail=[row.config?.symbol,row.secret_preview,row.last_error].filter(Boolean).join(" · ");
+    const detail=[row.config?.symbol,row.secret_preview,row.last_error].filter(Boolean).join(", ");
     if (detail) info.append(el("small","meta",detail));
+    if (VENUE_KINDS.includes(row.kind)) info.append(el("small","meta lavender-text",
+      "Demo and paper accounts only. Live order endpoints are blocked in code."));
     if (row.last_tested_ts_ms) {
       const time=el("time","meta","Tested " + duration(age(row.last_tested_ts_ms))+" ago");
       time.dataset.integrationTested=row.last_tested_ts_ms;
@@ -3118,7 +3250,7 @@ function renderIntegrations() {
     }
     const controls=el("div","actions");
     const toggle=flipSwitch("Enable "+row.name,row.enabled,enabled=>integrationAction(row,"update",{enabled}));
-    const test=action(row.kind==="llm_provider" ? "Test Connection" : "Test",()=>integrationAction(row,"test",{}),"button");
+    const test=action(row.kind==="llm_provider"||VENUE_KINDS.includes(row.kind) ? "Test Connection" : "Test",()=>integrationAction(row,"test",{}),"button");
     const edit=action("Edit",()=>openIntegration(row),"button");
     controls.append(toggle,test,edit);
     if (!row.built_in) controls.append(action("Remove",async()=>{
@@ -3135,9 +3267,11 @@ function integrationFields() {
   const endpoint=kind==="rss_feed" || kind==="webhook";
   const symbol=kind==="equity_watchlist" || kind==="mover_exclude";
   const ai=kind==="llm_provider";
+  const venue=VENUE_KINDS.includes(kind);
   const fields={url:endpoint,symbol,app:kind==="sec_edgar",email:kind==="sec_edgar",
     token:kind==="telegram",chat:kind==="telegram",base:ai,model:ai,key:ai,cap:ai,local:ai,enabled:ai,
-    clear:Boolean(integrationEditor)&&(endpoint||kind==="sec_edgar"||kind==="telegram"||ai)};
+    venuekey:venue,venuesecret:venue,
+    clear:Boolean(integrationEditor)&&(endpoint||kind==="sec_edgar"||kind==="telegram"||ai||venue)};
   for (const [key,visible] of Object.entries(fields)) {
     $("integration-"+key+"-row").hidden=!visible;
     $("integration-"+key).disabled=!visible;
@@ -3147,6 +3281,7 @@ function integrationFields() {
   $("integration-base").required=$("integration-cap").required=ai;
   text("integration-editor-help",kind==="webhook" ? "The URL is kept private. Testing sends one paper-mode ping to this endpoint."
     : ai ? "When enabled, screened public headlines and SEC filing text are sent to this provider. Leave the API key blank to keep the saved key."
+    : venue ? "Use keys from the demo or paper portal only. Keys are stored in the owner-only secrets file and never shown again. Leave blank to keep the saved keys."
     : integrationEditor&&fields.clear ? "Leave secret fields blank to keep the current values." : "");
 }
 
@@ -3193,6 +3328,8 @@ async function saveIntegration(event) {
     if (value("key")) payload.secret=value("key");
   } else if (kind==="telegram"&&(value("token")||value("chat"))) {
     payload.secret={token:value("token"),chat_id:value("chat")};
+  } else if (VENUE_KINDS.includes(kind)&&(value("venuekey")||value("venuesecret"))) {
+    payload.secret={api_key:value("venuekey"),api_secret:value("venuesecret")};
   }
   integrationSaving=true;
   $("integration-save").disabled=true;
@@ -3299,7 +3436,7 @@ async function resetIndicators() {
 $("integration-add").addEventListener("click",()=>openIntegration());
 $("integration-kind").addEventListener("change",()=>{
   const kind=$("integration-kind").value;
-  const singleton=["telegram","sec_edgar","llm_provider"].includes(kind)&&list(snapshot?.integrations).find(row=>row.kind===kind);
+  const singleton=["telegram","sec_edgar","llm_provider",...VENUE_KINDS].includes(kind)&&list(snapshot?.integrations).find(row=>row.kind===kind);
   if (singleton) openIntegration(singleton); else integrationFields();
 });
 $("integration-form").addEventListener("submit",saveIntegration);
@@ -3372,7 +3509,7 @@ function updateEngineDraft() {
       || $("max-same-direction").valueAsNumber !== state.max_same_direction_crypto))
     || ("risk_off_scale_factor" in state && ($("risk-scaling").checked !== state.regime_risk_scaling_enabled
       || Number($("risk-scale").value) !== state.risk_off_scale_factor))
-    || learningDirty(state);
+    || learningDirty(state) || realismDirty(state);
   renderSettings();
 }
 
@@ -3387,6 +3524,10 @@ async function saveEngine(event) {
   if ("risk_off_scale_factor" in currentSettings()) Object.assign(payload, {
     regime_risk_scaling_enabled:$("risk-scaling").checked, risk_off_scale_factor:Number($("risk-scale").value)});
   if ("auto_self_improve_enabled" in currentSettings()) Object.assign(payload, learningPayload());
+  if ("venue_mirror_mode" in currentSettings()) Object.assign(payload, realismPayload());
+  if (payload.venue_mirror_mode === "SHADOW_MIRROR" && currentSettings().venue_mirror_mode !== "SHADOW_MIRROR"
+      && !await confirmAction("Mirror trades to demo venues?", "New paper trades are copied to the enabled Binance Demo and "
+        + "Alpaca Paper accounts with native stops and targets. Only demo and paper hosts can be reached.", "Turn On")) return;
   if (payload.auto_self_improve_enabled && payload.learning_apply_mode === "AUTO_APPLY"
       && !(currentSettings().auto_self_improve_enabled && currentSettings().learning_apply_mode === "AUTO_APPLY")
       && !await confirmAction("Let Sentinel apply learned changes itself?", "Each change is small and must pass a holdout check, "
@@ -3799,6 +3940,16 @@ for (const button of nodes("[data-learning-mode]")) button.addEventListener("cli
 for (const id of ["learning-enabled","learning-cycle","learning-target"]) $(id).addEventListener("input",updateEngineDraft);
 $("learning-enabled").addEventListener("change",updateEngineDraft);
 $("learning-run").addEventListener("click",runLearningNow);
+$("reconcile-run").addEventListener("click",runReconcile);
+for (const button of nodes("[data-mirror-mode]")) button.addEventListener("click",()=>{
+  mirrorMode = button.dataset.mirrorMode;
+  selected("[data-mirror-mode]", "mirrorMode", mirrorMode);
+  updateEngineDraft();
+});
+for (const id of ["realism-autopause","realism-depth","realism-divergence"]) {
+  $(id).addEventListener("input",updateEngineDraft);
+  $(id).addEventListener("change",updateEngineDraft);
+}
 $("proving-link").addEventListener("click",()=>{
   showView("journal");
   requestAnimationFrame(() => $("graduation-card").scrollIntoView({block:"start"}));

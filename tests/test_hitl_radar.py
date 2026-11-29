@@ -67,7 +67,8 @@ def test_migration_preserves_v3_positions_and_ledger(tmp_path):
             "weekly_loss_limit_pct":6.0, "max_same_direction_crypto":2, "telegram_commands_enabled":False,
             "regime_risk_scaling_enabled":True, "risk_off_scale_factor":0.5,
             "auto_self_improve_enabled":False, "learning_apply_mode":"ADVISORY", "learning_cycle_trades":15,
-            "graduation_target_trades":200}
+            "graduation_target_trades":200, "venue_mirror_mode":"SIM_ONLY", "max_depth_slippage_bps":35.0,
+            "max_venue_divergence_pct":0.75, "reconcile_auto_pause_on_drift":True}
         control(db, now, "mode", 0, {"execution_mode":"PAUSED"})
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             db.execute("DELETE FROM audit_log")

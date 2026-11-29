@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+import aiohttp
 from aiohttp import ClientSession, ClientTimeout, web
 
 from . import charts
@@ -21,6 +22,7 @@ from .models import utc_ms
 from .journal import auto_readiness, calibration, execution_quality, has_journal, update_journal
 from .market_intel import cached_market_intel
 from .graduation import evaluate_graduation
+from .reconcile import reconciliation_view
 from .learner import learning_view
 from .watchdog import database_path, sampled_storage_stats, watchdog_view
 from .orders import cancel_order, is_conditional, order_rows, place_conditional
@@ -382,6 +384,9 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
     alerts = alert_rows(db)
     if alerts is not None:
         dashboard["price_alerts"] = alerts
+    reconciliation = reconciliation_view(db)
+    if reconciliation is not None:
+        dashboard["reconciliation"] = reconciliation
     learning = learning_view(db, now)
     if learning is not None:
         dashboard["learning"] = learning
@@ -574,6 +579,7 @@ class SnapshotHub:
         self.readers = {}
         self.candle_cache = charts.TTLCache(30, 100)
         self.positioning_cache = charts.TTLCache(60, 100)
+        self.realism_cache = charts.TTLCache(10, 100)
 
     async def read(self, key, query):
         task = self.readers.get(key)
@@ -730,7 +736,66 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         if sample is None:
             return web.json_response({"error": "No fresh price is available for this symbol."}, status=409,
                                      headers={"Cache-Control": "no-store"})
-        return web.json_response(sample.view(), headers={"Cache-Control": "no-store"})
+        view = sample.view()
+        if market in ("perp", "spot"):
+            view.update(await realism_preview(symbol, market, (sample.bid + sample.ask) / 2))
+        return web.json_response(view, headers={"Cache-Control": "no-store"})
+
+    async def realism_preview(symbol, market, mid):
+        """Order-book depth, exchange precision and a second-venue price for the ticket. Best effort."""
+        from .exchange_rules import depth_preview, exchange_filter, fetch_orderbook_depth
+        from .sanity import check_price_sanity
+
+        def local(db):
+            limit = db.execute("SELECT value_json FROM runtime_settings WHERE key='max_venue_divergence_pct'").fetchone()
+            depth_limit = db.execute("SELECT value_json FROM runtime_settings WHERE key='max_depth_slippage_bps'").fetchone()
+            return (exchange_filter(db, symbol, "binance", market), json.loads(limit[0]) if limit else None,
+                    json.loads(depth_limit[0]) if depth_limit else None)
+        try:
+            flt, divergence_limit, depth_limit = await asyncio.to_thread(read_only, database, local)
+        except (sqlite3.Error, OSError, ValueError):
+            return {}
+        if divergence_limit is None:
+            return {}  # Pre-Phase-17 database.
+        out = {"limits": {"max_depth_slippage_bps": depth_limit, "max_venue_divergence_pct": divergence_limit}}
+        cached = hub.realism_cache.get((symbol, market))
+        if cached is None:
+            cached = {}
+            try:
+                async with upstream, ClientSession(trust_env=False) as session:
+                    try:
+                        book = await fetch_orderbook_depth(session, symbol, market)
+                        cached["depth_preview"] = {**depth_preview(book, flt), "bids": book["bids"], "asks": book["asks"]}
+                    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, KeyError, TypeError):
+                        pass
+                    sanity = await check_price_sanity(session, symbol, mid, divergence_limit)
+                    cached["sanity"] = sanity.as_dict()
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                pass
+            hub.realism_cache.set((symbol, market), cached)
+        out.update(cached)
+        if "depth_preview" not in out and flt:
+            out["depth_preview"] = {"top_bid": None, "top_ask": None, "book_depth_usd_20": None,
+                                    "step_size": flt["step_size"], "min_notional": flt["min_notional"]}
+        return out
+
+    async def reconcile_endpoint(request):
+        check_loopback(request, require_origin=True, require_action=True)
+        from .integrations import venue_adapters
+        from .reconcile import reconcile_all, reconciliation_view
+
+        with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=rw", uri=True, timeout=5)) as db:
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA foreign_keys=ON")
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='reconciliation_runs'").fetchone():
+                return no_store({"error": "Restart the engine to migrate this database first."}, 409)
+            async with ClientSession(trust_env=False) as session:
+                adapters = app.get("venue_override") or venue_adapters(db, secrets_path(database), session)
+                runs = await reconcile_all(db, adapters, utc_ms())
+            view = reconciliation_view(db)
+        message = ("Mirroring is off, so there is nothing to check." if view["mode"] != "SHADOW_MIRROR"
+                   else "No demo venue is enabled with keys." if not runs else None)
+        return no_store({"runs": runs, "reconciliation": view, "message": message})
 
     upstream = asyncio.Semaphore(3)
     yahoo_urls = tuple(config.get("macro", {}).get("urls", ()))
@@ -982,6 +1047,7 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_get("/api/export/weekly-review", weekly_review_endpoint, allow_head=False)
     app.router.add_post("/api/orders/manual", action_handler("manual"))
     app.router.add_get("/api/quote", quote_endpoint, allow_head=False)
+    app.router.add_post("/api/reconcile/run", reconcile_endpoint)
     app.router.add_get("/api/candles", candles_endpoint, allow_head=False)
     app.router.add_get("/api/positioning", positioning_endpoint, allow_head=False)
     app.router.add_post("/api/integrations", action_handler("add", management=True))

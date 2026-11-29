@@ -301,7 +301,12 @@ async def mover_loop(session, store, exclusions=DEFAULT_MOVER_EXCLUSIONS, *, ran
                 save_core_perp_deltas(store.db, payload, received)
             if start >= refresh_due:
                 exchange_info, _ = await read_body(session, EXCHANGE_INFO)
-                eligible = coin_perpetuals(json.loads(exchange_info))
+                info_payload = json.loads(exchange_info)
+                eligible = coin_perpetuals(info_payload)
+                from .exchange_rules import parse_exchange_info, save_exchange_filters
+
+                with store.db:  # Precision and minimum-size rules ride along with the hourly universe refresh.
+                    save_exchange_filters(store.db, parse_exchange_info(info_payload, "perp"), received)
                 if len(eligible) < 30:
                     raise ValueError("fewer than 30 confirmed Binance coin perpetuals")
                 universe, refresh_due = eligible, start + 3600

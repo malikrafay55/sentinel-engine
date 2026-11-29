@@ -42,7 +42,8 @@ def test_migration_019_widens_auto_cap_and_adds_learning_tables(tmp_path):
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         after = db.execute("SELECT * FROM runtime_settings ORDER BY key").fetchall()
-        assert [row for row in after if row[0] not in new] == before
+        later = {"venue_mirror_mode", "max_depth_slippage_bps", "max_venue_divergence_pct", "reconcile_auto_pause_on_drift"}
+        assert [row for row in after if row[0] not in new and row[0] not in later] == before
         assert {row[0]: row[1] for row in after if row[0] in new} == new
         db.execute("UPDATE runtime_settings SET value_json='15' WHERE key='auto_max_daily_trades'")
         for key, value in (("auto_max_daily_trades", "16"), ("learning_apply_mode", '"YOLO"'), ("learning_cycle_trades", "9"),

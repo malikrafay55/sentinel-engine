@@ -236,6 +236,9 @@ class Storage:
                 "DELETE FROM llm_triage_calls WHERE ts_ms <= ?", (now - 3_600_000,)).rowcount
             removed["equity_quotes"] = self.db.execute(
                 "DELETE FROM equity_quotes WHERE received_ts_ms < ?", (cutoff,)).rowcount
+            if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='reconciliation_runs'").fetchone():
+                removed["reconciliation_runs"] = self.db.execute(
+                    "DELETE FROM reconciliation_runs WHERE ts_ms < ?", (cutoff,)).rowcount
             removed["paper_periodic_marks"] = self.db.execute("""
                 DELETE FROM paper_equity_ledger WHERE event_type='MARK' AND ts_ms < ?
             """, (cutoff,)).rowcount
