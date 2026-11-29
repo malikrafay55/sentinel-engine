@@ -85,7 +85,8 @@ def execution_quality(db, starting_balance, season_id=None):
 CLASSIFIED = """
     WITH classified AS (
         SELECT o.*, CASE
-            WHEN p.execution_origin='MANUAL' THEN 'APPROVED'
+            -- Only approvals that went through; a FAILED approval never became a trade.
+            WHEN p.execution_origin='MANUAL' AND p.status IN ('APPROVED','EXECUTED') THEN 'APPROVED'
             WHEN p.status='REJECTED' THEN 'REJECTED'
             WHEN p.status='EXPIRED' THEN 'EXPIRED'
         END AS decision
