@@ -41,7 +41,8 @@ def test_migration_014_keeps_settings_and_adds_alerts(tmp_path):
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         after = db.execute("SELECT * FROM runtime_settings ORDER BY key").fetchall()
-        assert [row for row in after if row[0] != "telegram_commands_enabled"] == before
+        assert [row for row in after if row[0] not in {"telegram_commands_enabled", "regime_risk_scaling_enabled",
+                                                       "risk_off_scale_factor"}] == before
         assert db.execute("SELECT value_json FROM runtime_settings WHERE key='telegram_commands_enabled'").fetchone() == (
             "false",)
         with pytest.raises(sqlite3.IntegrityError):

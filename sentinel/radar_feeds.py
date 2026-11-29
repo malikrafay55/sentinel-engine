@@ -21,6 +21,9 @@ CORE_PERPS = frozenset({"BTCUSDT", "ETHUSDT", "SOLUSDT"})
 PRICE_URL = "https://fapi.binance.com/fapi/v1/ticker/price"
 BOOK_URL = "https://fapi.binance.com/fapi/v1/ticker/bookTicker"
 PREMIUM_URL = "https://fapi.binance.com/fapi/v1/premiumIndex"
+FUNDING_INFO_URL = "https://fapi.binance.com/fapi/v1/fundingInfo"
+CROWDED_8H_RATE = 0.0005  # +/-5 bps per 8 hours, about 55% a year.
+FUNDING_FRESH_MS = 180_000
 MOVER_URL = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 EXCHANGE_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 DEFAULT_MOVER_EXCLUSIONS = frozenset({
@@ -173,6 +176,79 @@ def parse_movers(payload, received, exclusions=DEFAULT_MOVER_EXCLUSIONS, univers
     return sorted(rows, key=lambda item: (-item[3], item[0]))[:30]
 
 
+def funding_intervals(payload):
+    """Symbols Binance funds on a non-default schedule, from /fapi/v1/fundingInfo."""
+    out = {}
+    for item in payload if isinstance(payload, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("symbol"), str):
+            hours = item.get("fundingIntervalHours")
+            if type(hours) is int and 1 <= hours <= 24:
+                out[item["symbol"]] = hours
+    return out
+
+
+def parse_funding(payload, symbols, received, intervals=None):
+    """Rows for perp_funding_snapshots from the all-symbols /fapi/v1/premiumIndex response."""
+    if not isinstance(payload, list):
+        raise ValueError("premiumIndex response is not a list")
+    intervals = intervals or {}
+    rows = []
+    for item in payload:
+        if not isinstance(item, dict) or item.get("symbol") not in symbols:
+            continue
+        symbol = item["symbol"]
+        mark, index, rate = finite(item["markPrice"]), finite(item["indexPrice"]), finite(item["lastFundingRate"])
+        next_funding = int(item["nextFundingTime"])
+        if mark <= 0 or index <= 0 or abs(rate) >= 1 or next_funding < 0:
+            continue
+        hours = intervals.get(symbol, 8)
+        rows.append((symbol, mark, index, (mark / index - 1) * 10_000, rate, hours, rate * (24 / hours) * 365 * 100,
+                     next_funding, received))
+    return rows
+
+
+def crowding_tag(funding_rate, interval_hours=8):
+    """Extreme crowding, judged on the 8-hour equivalent rate so 4h and 1h schedules compare fairly."""
+    eight_hour = funding_rate * 8 / interval_hours
+    return "CROWDED_LONG" if eight_hour >= CROWDED_8H_RATE else "CROWDED_SHORT" if eight_hour <= -CROWDED_8H_RATE else None
+
+
+def save_funding(db, rows):
+    db.execute("DELETE FROM perp_funding_snapshots")
+    db.executemany("INSERT INTO perp_funding_snapshots VALUES (?,?,?,?,?,?,?,?,?)", rows)
+
+
+def funding_scanner(db, now, limit=15):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='perp_funding_snapshots'").fetchone():
+        return None
+    cursor = db.execute("""
+        SELECT * FROM perp_funding_snapshots WHERE received_ts_ms BETWEEN ? AND ?
+        ORDER BY abs(funding_rate * 8.0 / funding_interval_hours) DESC, symbol LIMIT ?
+    """, (now - FUNDING_FRESH_MS, now + MAX_FUTURE_SKEW_MS, limit))
+    names = [column[0] for column in cursor.description]
+    out = []
+    for row in cursor:
+        item = dict(zip(names, row))
+        item["funding_8h_bps"] = item["funding_rate"] * 10_000 * 8 / item["funding_interval_hours"]
+        item["extreme_tag"] = crowding_tag(item["funding_rate"], item["funding_interval_hours"])
+        out.append(item)
+    return out
+
+
+async def scan_funding(session, store, symbols, intervals):
+    """One batch premiumIndex call for every scanned perpetual. Its failure never stops the mover scan."""
+    try:
+        data, received = await read_body(session, PREMIUM_URL)
+        rows = parse_funding(json.loads(data), symbols, received, intervals)
+        if not rows:
+            raise ValueError("premiumIndex returned none of the scanned symbols")
+        with store.db:
+            save_funding(store.db, rows)
+        store.health("funding_scanner", received, "ok", rows=len(rows))
+    except FEED_ERRORS as error:
+        store.health("funding_scanner", utc_ms(), "error", error=str(error)[:300])
+
+
 def mover_threshold(rows):
     return median([item["quote_volume"] for item in rows]) if rows else float("inf")
 
@@ -213,7 +289,7 @@ async def fetch_perp_prices(session, symbols):
 
 async def mover_loop(session, store, exclusions=DEFAULT_MOVER_EXCLUSIONS, *, ranges=None, exclusions_loader=None):
     exclusions = DEFAULT_MOVER_EXCLUSIONS | frozenset(exclusions)
-    universe, refresh_due = None, 0
+    universe, refresh_due, intervals = None, 0, {}
     loop = asyncio.get_running_loop()
     while True:
         start = loop.time()
@@ -229,6 +305,11 @@ async def mover_loop(session, store, exclusions=DEFAULT_MOVER_EXCLUSIONS, *, ran
                 if len(eligible) < 30:
                     raise ValueError("fewer than 30 confirmed Binance coin perpetuals")
                 universe, refresh_due = eligible, start + 3600
+                try:
+                    info, _ = await read_body(session, FUNDING_INFO_URL)
+                    intervals = funding_intervals(json.loads(info))
+                except FEED_ERRORS:
+                    intervals = {}  # Default 8h; the scanner still works.
             active_exclusions = exclusions_loader() if exclusions_loader else exclusions
             rows = parse_movers(payload, received, active_exclusions, universe)
             if len(rows) < 30:
@@ -244,6 +325,8 @@ async def mover_loop(session, store, exclusions=DEFAULT_MOVER_EXCLUSIONS, *, ran
                     ranges[symbol] = ((finite(item["highPrice"]) - finite(item["lowPrice"])) / price, received)
             store.health("crypto_movers", received, "ok", rows=len(rows))
             LOG.info("radar crypto mover scanner stored %d USDT perpetuals", len(rows))
+            if store.db.execute("SELECT 1 FROM sqlite_schema WHERE name='perp_funding_snapshots'").fetchone():
+                await scan_funding(session, store, {row[0] for row in rows} | CORE_PERPS, intervals)
         except FEED_ERRORS as error:
             store.health("crypto_movers", utc_ms(), "error", error=str(error))
         await asyncio.sleep(max(0, 60 - (loop.time() - start)))

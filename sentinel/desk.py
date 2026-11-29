@@ -137,7 +137,8 @@ def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_posit
     allowed = {
         "mode": {"execution_mode", "auto_min_score", "auto_allow_gap_chase", "auto_max_daily_trades",
                  "margin_mode", "default_leverage", "daily_loss_limit_pct", "weekly_loss_limit_pct",
-                 "max_same_direction_crypto", "telegram_commands_enabled"},
+                 "max_same_direction_crypto", "telegram_commands_enabled", "regime_risk_scaling_enabled",
+                 "risk_off_scale_factor"},
         "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode",
                     "order_type", *TP1_FIELDS}, "reject": {"note"}, "close": {"close_pct", "note"},
         "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note", *TP1_FIELDS},
@@ -167,6 +168,10 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
                 raise ValueError(f"{key} must be a number from 0 to {maximum}")
         if "telegram_commands_enabled" in payload and type(payload["telegram_commands_enabled"]) is not bool:
             raise ValueError("telegram_commands_enabled must be true or false")
+        if "regime_risk_scaling_enabled" in payload and type(payload["regime_risk_scaling_enabled"]) is not bool:
+            raise ValueError("regime_risk_scaling_enabled must be true or false")
+        if "risk_off_scale_factor" in payload:
+            number(payload, "risk_off_scale_factor", None, .25, 1.0)
         if "max_same_direction_crypto" in payload and (
                 type(payload["max_same_direction_crypto"]) is not int or not 1 <= payload["max_same_direction_crypto"] <= 3):
             raise ValueError("max_same_direction_crypto must be an integer from 1 to 3")
