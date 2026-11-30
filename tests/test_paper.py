@@ -78,7 +78,7 @@ def test_upgrade_preserves_phase1_and_enforces_foreign_keys(tmp_path):
     with closing(open_db(path, old)) as db, db:
         db.execute("INSERT INTO feed_health(adapter_name,status) VALUES ('preserved','ok')")
     with closing(open_db(path)) as db:
-        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,), (13,), (14,), (15,), (16,), (17,), (18,), (19,)]
+        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,), (13,), (14,), (15,), (16,), (17,), (18,), (19,), (20,)]
         assert db.execute("SELECT adapter_name FROM feed_health").fetchall() == [("preserved",)]
         with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
             db.execute("""

@@ -12,7 +12,7 @@ from .calendar import guarded_event
 from .desk import (apply_soft_breakers, approval_sizing, audit, auto_count, equity_sample, persisted_crypto_quote,
                    settings)
 from .indicators import atr
-from .integrations import (active_symbols, credentials_for, integration_rows, legacy_env, public_feed, public_session,
+from .integrations import (venue_adapters, active_symbols, credentials_for, integration_rows, legacy_env, public_feed, public_session,
                            read_secrets, row_config, sec_identity, secrets_path, webhook_ping)
 from .llm_triage import CatalystTriage
 from .models import synthetic_quote, utc_ms
@@ -26,11 +26,16 @@ from .journal import fill_telemetry, has_journal, record_fill_telemetry
 from .market_intel import regime_risk
 from .learner import bucket_key, bucket_rule, check_policy_rollback, run_learning_cycle
 from .telemetry import evaluate_post_exit, missing_post_exit_perps
+from .exchange_rules import gather_depths, refresh_spot_filters
+from .reconcile import open_incident, reconcile_all
+from .sanity import SecondaryQuotes, check_price_sanity
+from .venues.mirror import VenueMirror, mirror_mode
 from .orders import approval_tp1, resolve_proposal
 from .signal_rules import TECHNICAL_KEYS, default_rules, indicators, score_breakdown
 from .strategies.base import Idea
 
 LOG = logging.getLogger(__name__)
+DEPTH_FRESH_MS = 5_000
 HOUR = 3_600_000
 TTL = 4 * HOUR
 MAX_MANUAL_APPROVAL_AGE_MS = 60_000
@@ -290,6 +295,26 @@ class Radar:
         self.has_orders = has_orders(self.db)
         if sender is not None:
             self.paper.notify = sender.offer
+        # Phase 17: execution realism. Depth and cross-venue checks are fetched just before execution.
+        self.depths, self.sanity_checks = {}, {}
+        self.adapters, self.adapters_loaded = {}, 0
+        self.adapter_override = None  # Tests inject mocked venues here.
+        self.mirror = VenueMirror(self.db, self.adapters, sender.offer if sender is not None else None)
+        self.secondary = SecondaryQuotes()
+
+    async def alpaca_upgrade(self, item):
+        """With Alpaca Paper enabled, replace the delayed Yahoo price with Alpaca's live IEX mid. Yahoo keeps the
+        session, gap and volume fields. Any Alpaca failure keeps the Yahoo quote."""
+        adapter = self.load_adapters(utc_ms()).get("alpaca_paper") if hasattr(self, "adapters") else None
+        if adapter is None or item.get("market_state") == "CLOSED":
+            return item
+        try:
+            live = await adapter.fetch_latest_quote(item["symbol"])
+        except Exception:
+            return item
+        received = utc_ms()
+        return {**item, "source": "alpaca_iex", "price": (live["bid"] + live["ask"]) / 2, "is_delayed": 0,
+                "source_ts_ms": received, "received_ts_ms": received, "staleness_sec": 0}
 
     def watchlist(self):
         return active_symbols(self.db, "equity_watchlist", CORE)
@@ -339,6 +364,7 @@ class Radar:
         async def fetch():
             async with self.equity_limit:
                 item = await fetch_equity(self.session, self.config["macro"]["urls"], symbol)
+            item = await self.alpaca_upgrade(item)
             self.store.check_disk(item["received_ts_ms"])
             with self.db:
                 save_equity(self.db, item)
@@ -646,6 +672,92 @@ class Radar:
         max_age = min(2999, self.paper.config["max_quote_age_ms"])
         return quote if quote and not quote.is_delayed and quote_is_fresh(quote, now, max_age) else None
 
+    def fresh_depth(self, symbol, market, now):
+        hit = self.depths.get((symbol, market))
+        return hit[1] if hit and 0 <= now - hit[0] <= DEPTH_FRESH_MS else None
+
+    def load_adapters(self, now):
+        if self.adapter_override is not None:
+            adapters = self.adapter_override
+        elif now - self.adapters_loaded < 60_000:
+            return self.adapters
+        else:
+            try:
+                adapters = venue_adapters(self.db, self.secret_file, self.session)
+            except (OSError, ValueError, KeyError):
+                LOG.warning("demo venue credentials could not be read")
+                adapters = {}
+            self.adapters_loaded = now
+        self.adapters.clear()
+        self.adapters.update(adapters)
+        return self.adapters
+
+    async def prepare_execution_checks(self, now):
+        """Fetch 20-level books and second-venue prices for crypto entries and requested closes about to run."""
+        if not self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='exchange_filters'").fetchone():
+            return
+        mode = settings(self.db, now)
+        if mode["execution_mode"] == "PAUSED":
+            return
+        entries = [(row[0], row[1]) for row in self.db.execute("""
+            SELECT DISTINCT symbol,market_type FROM trade_proposals
+            WHERE status='APPROVED' AND market_type IN ('perp','spot') AND venue='binance' AND expires_ts_ms>?
+        """, (now,))]
+        closes = [(row[0], row[1]) for row in self.db.execute("""
+            SELECT DISTINCT p.symbol,p.market_type FROM position_close_requests r JOIN paper_positions p ON p.id=r.position_id
+            WHERE r.status='CLOSE_REQUESTED' AND p.status='OPEN' AND p.market_type IN ('perp','spot')
+        """)]
+        wanted = sorted(set(entries) | set(closes))
+        if not wanted:
+            return
+        books = await gather_depths(self.session, wanted)
+        for key, depth in books.items():
+            self.depths[key] = (now, depth)
+        limit = mode.get("max_venue_divergence_pct", 0.75)
+        for symbol, market in entries:
+            quote = self.runtime_quote(symbol, market, now)
+            book = books.get((symbol, market))
+            primary = ((quote.bid + quote.ask) / 2 if quote else
+                       (book["bids"][0][0] + book["asks"][0][0]) / 2 if book else None)
+            if primary:
+                self.sanity_checks[symbol] = (now, await check_price_sanity(self.session, symbol, primary, limit,
+                                                                            self.secondary))
+
+    def sanity_for(self, symbol, now):
+        hit = self.sanity_checks.get(symbol)
+        return hit[1] if hit and 0 <= now - hit[0] <= DEPTH_FRESH_MS else None
+
+    def block_divergence(self, row, now, result):
+        """Fail-closed on a confirmed price disagreement between venues. Runs inside the execution transaction."""
+        self.db.execute("UPDATE trade_proposals SET status='FAILED',decided_ts_ms=?,decision_note=? WHERE id=?",
+                        (now, "PRICE_VENUE_DIVERGENCE", row["id"]))
+        quote = self.runtime_quote(row["symbol"], row["market_type"], now)
+        primary = (quote.bid + quote.ask) / 2 if quote else None
+        audit(self.db, now, "SYSTEM", "PROPOSAL_FAILED", "proposal", row["id"], "PRICE_VENUE_DIVERGENCE",
+              origin=row["execution_origin"], primary_price=primary, secondary_venue=result.secondary_venue,
+              secondary_price=result.secondary_price, divergence_pct=result.divergence_pct)
+        open_incident(self.db, now, "PRICE_DIVERGENCE", "WARN",
+                      f"{row['symbol']} Binance and {result.secondary_venue} disagree by {result.divergence_pct:.2f}%",
+                      {"symbol": row["symbol"], "primary_price": primary, "secondary_venue": result.secondary_venue,
+                       "secondary_price": result.secondary_price, "divergence_pct": result.divergence_pct})
+
+    async def venue_tick(self, now, next_reconcile):
+        """Mirror local changes to demo venues, and reconcile every 60 seconds. Never raises into the engine."""
+        mode, _ = mirror_mode(self.db)
+        if mode != "SHADOW_MIRROR":
+            return next_reconcile
+        adapters = self.load_adapters(now)
+        if not adapters:
+            return next_reconcile
+        try:
+            await self.mirror.sync(now)
+            if now >= next_reconcile:
+                await reconcile_all(self.db, adapters, now, self.sender.offer if self.sender is not None else None)
+                next_reconcile = now + 60_000
+        except Exception:
+            LOG.warning("venue mirror or reconciliation skipped after an internal error", exc_info=True)
+        return next_reconcile
+
     async def prepare_entry_quotes(self, now):
         mode = settings(self.db, now)["execution_mode"]
         if mode == "PAUSED":
@@ -694,8 +806,9 @@ class Radar:
             row = latest_equity(self.db, symbol)
             if (row and row["market_state"] != "CLOSED" and 0 <= now-row["received_ts_ms"] <= 360_000
                     and 0 <= now-row["source_ts_ms"] <= 1_200_000):
-                return synthetic_quote(symbol, venue, market, row["price"], 3, now, 1), {
-                    "quote_source": "equity_delayed", "quote_age_ms": now-row["received_ts_ms"],
+                live = not row["is_delayed"]
+                return synthetic_quote(symbol, venue, market, row["price"], 3, now, 0 if live else 1), {
+                    "quote_source": "live_bbo" if live else "equity_delayed", "quote_age_ms": now-row["received_ts_ms"],
                     "source_age_ms": now-row["source_ts_ms"],
                 }
             return None, None
@@ -803,12 +916,18 @@ class Radar:
                 return  # A distinct execution quote is needed after a previous trade on this symbol.
             idea = Idea(row["direction"], row["ref_price"], row["stop_loss"], row["take_profit"],
                         row["composite_score"]/100, row["rationale"])
+            sanity = self.sanity_for(row["symbol"], now) if row["market_type"] in ("perp", "spot") else None
+            if sanity is not None and sanity.status == "DIVERGED":
+                self.block_divergence(row, now, sanity)
+                return
             result = self.paper.submit(now, RADAR_STRATEGY,
                 SimpleNamespace(quote=quote, regime=SimpleNamespace(id=regime_id), trigger_close=trigger), idea,
                 risk_pct=row["suggested_risk_pct"], delayed=bool(quote.is_delayed), atomic=False,
                 leverage=row["leverage"], margin_mode=row["margin_mode"], target_margin_usd=target_margin,
                 trailing_stop_pct=row["trailing_stop_pct"], tp1=tp1,
-                telemetry={"proposal": row, "meta": meta, "reference": row["ref_price"]})
+                depth=self.fresh_depth(row["symbol"], row["market_type"], now),
+                telemetry={"proposal": row, "meta": meta, "reference": row["ref_price"],
+                           "divergence_pct": sanity.divergence_pct if sanity is not None else None})
             if result:
                 signal = self.db.execute("""
                     SELECT id,rejection_reason FROM signals WHERE strategy_name=? AND symbol=?
@@ -945,7 +1064,8 @@ class Radar:
                 continue
             if quote and (row["market_type"] == "equity_sim" or quote.received_ts_ms >= row["requested_ts_ms"]):
                 reason = self.paper.on_quote(quote, delayed=bool(quote.is_delayed), atomic=False, manual=True,
-                                             close_pct=row["close_pct"])
+                                             close_pct=row["close_pct"],
+                                             depth=self.fresh_depth(row["symbol"], row["market_type"], now))
                 if reason:
                     self.close_result(row, now, "CLOSED", reason)
                     continue
@@ -1033,11 +1153,20 @@ class Radar:
         next_scan = 0
         next_alerts = 0
         next_learning = 0
+        next_reconcile = 0
+        next_spot_filters = 0
         while True:
             now = utc_ms()
             if now >= next_learning:
                 self.learning_tick(now)
                 next_learning = now + 3_600_000
+            if now >= next_spot_filters and self.db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='exchange_filters'").fetchone():
+                next_spot_filters = now + 6 * 3_600_000
+                try:
+                    await refresh_spot_filters(self.session, self.db, set(self.config.get("crypto", {}).get("symbols", ())), now)
+                except FEED_ERRORS + (asyncio.TimeoutError,):
+                    next_spot_filters = now + 600_000
             if now >= next_scan:
                 self.scans(now)
                 next_scan = now + 30_000
@@ -1045,5 +1174,10 @@ class Radar:
                 self.check_price_alerts(now)
                 next_alerts = now + 10_000
             failures = await self.prepare_entry_quotes(now)
+            try:
+                await self.prepare_execution_checks(now)
+            except Exception:  # Depth and cross-checks are best effort; execution falls back to modeled fills.
+                LOG.warning("execution realism checks skipped", exc_info=True)
             self.execution_tick(utc_ms(), failed_entry_quotes=failures)
+            next_reconcile = await self.venue_tick(utc_ms(), next_reconcile)
             await asyncio.sleep(1)

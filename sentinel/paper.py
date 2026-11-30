@@ -209,7 +209,49 @@ def margin_metrics(positions, prices, equity):
 
 
 def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage=1,
-               margin_mode="CROSS", target_margin_usd=None, fill_price=None):
+               margin_mode="CROSS", target_margin_usd=None, fill_price=None, depth=None, filters=None,
+               max_depth_bps=None, fill_info=None):
+    """Size an entry. With a live order book the fill is the book's VWAP for the final quantity; with exchange
+    filters the quantity is floored to the step and checked against the minimums. `fill_info`, when given, is
+    filled with how the price was modeled."""
+    if depth is not None and fill_price is None:
+        from dataclasses import replace
+
+        from .exchange_rules import book_side, walk_orderbook
+
+        side = "BUY" if idea.direction == "LONG" else "SELL"
+        # The walked 20-level book decides fillability, not the top level's size: a risk-sized order larger than
+        # the whole book is refused rather than silently shrunk.
+        quote = replace(quote, **({"ask_size": math.inf} if side == "BUY" else {"bid_size": math.inf}))
+        modeled, reason = size_trade(quote, idea, equity, config, reserved, risk_pct=risk_pct, leverage=leverage,
+                                     margin_mode=margin_mode, target_margin_usd=target_margin_usd, filters=filters)
+        if reason:
+            return None, reason
+        first = walk_orderbook(book_side(depth, side), modeled[0], side)
+        if not first.fillable:
+            return None, "INSUFFICIENT_BOOK_DEPTH"
+        if max_depth_bps is not None and first.slippage_bps > max_depth_bps:
+            return None, "EXCESSIVE_BOOK_SLIPPAGE"
+        # Size again at the walked price (never better than the final fill), then fill at the final quantity's VWAP.
+        sized, reason = size_trade(quote, idea, equity, config, reserved, risk_pct=risk_pct, leverage=leverage,
+                                   margin_mode=margin_mode, target_margin_usd=target_margin_usd,
+                                   fill_price=first.vwap_price, filters=filters)
+        if reason:
+            return None, reason
+        final = walk_orderbook(book_side(depth, side), sized[0], side)
+        if fill_info is not None:
+            fill_info.update(fill_model="orderbook_walk", simulated_depth_slippage_bps=final.slippage_bps,
+                             top_price=final.top_price, levels_consumed=final.levels_consumed)
+        return finish_trade(quote, idea, sized[0], final.vwap_price, equity, config, reserved, leverage, margin_mode)
+    if fill_info is not None:
+        fill_info.update(fill_model="modeled_bps", simulated_depth_slippage_bps=None)
+    return _size_modeled(quote, idea, equity, config, reserved, risk_pct=risk_pct, leverage=leverage,
+                         margin_mode=margin_mode, target_margin_usd=target_margin_usd, fill_price=fill_price,
+                         filters=filters)
+
+
+def _size_modeled(quote, idea, equity, config, reserved, *, risk_pct=None, leverage=1,
+                  margin_mode="CROSS", target_margin_usd=None, fill_price=None, filters=None):
     if equity <= 0:
         return None, "NONPOSITIVE_EQUITY"
     slip = config["slippage_bps"] / 10_000
@@ -243,6 +285,23 @@ def size_trade(quote, idea, equity, config, reserved, *, risk_pct=None, leverage
               quote.ask_size if sign == 1 else quote.bid_size)
     if not math.isfinite(qty) or qty <= 0:
         return None, "NO_EXECUTABLE_QUANTITY"
+    if filters is not None:
+        from .exchange_rules import validate_order_filters
+
+        qty, reason = validate_order_filters(qty, entry, filters)
+        if reason:
+            return None, reason
+    return finish_trade(quote, idea, qty, entry, equity, config, reserved, leverage, margin_mode)
+
+
+def finish_trade(quote, idea, qty, entry, equity, config, reserved, leverage, margin_mode):
+    """Fees, opening mark-to-market, margin and liquidation for a sized order at a known fill price."""
+    slip = config["slippage_bps"] / 10_000
+    fee = 0.0 if quote.market_type == "equity_sim" else config["taker_fee_bps"][quote.market_type] / 10_000
+    sign = 1 if idea.direction == "LONG" else -1
+    opposite = quote.bid if sign == 1 else quote.ask
+    liquidate = opposite * (1 - sign * slip)
+    entry_loss = sign * (entry - liquidate) + fee * (entry + liquidate)
     unrealized = -entry_loss * qty
     margin = qty * entry / leverage
     liq = estimate_liquidation(idea.direction, entry, qty, leverage, margin_mode, margin,
@@ -374,7 +433,7 @@ class Paper:
         return reserved_margin(self.db, excluding)
 
     def allocation(self, quote, idea, now, risk_pct=None, *, leverage=1, margin_mode="CROSS",
-                   target_margin_usd=None, fill_price=None, exclude_order=None):
+                   target_margin_usd=None, fill_price=None, exclude_order=None, depth=None, fill_info=None):
         if quote.market_type != "perp":
             leverage, margin_mode = 1, "CROSS"
         elif type(leverage) is not int or not 1 <= leverage <= 100 or margin_mode not in MARGIN_MODES:
@@ -399,13 +458,22 @@ class Paper:
         if cap is not None and same_direction_crypto(self.db, idea.direction) >= cap:
             return None, "MAX_SAME_DIRECTION_CRYPTO"
         reserved = self.reserved_margin() + order_reserved(self.db, exclude_order)
+        filters = max_depth = None
+        if self.DESK_GUARDS:
+            from .exchange_rules import exchange_filter
+
+            # Synthetic symbols without a cached rule pass through unchanged.
+            filters = exchange_filter(self.db, quote.symbol, quote.venue, quote.market_type)
+            max_depth = desk_setting(self.db, "max_depth_slippage_bps")
         return size_trade(quote, idea, account.equity, self.config, reserved,
                           risk_pct=risk_pct, leverage=leverage, margin_mode=margin_mode,
-                          target_margin_usd=target_margin_usd, fill_price=fill_price)
+                          target_margin_usd=target_margin_usd, fill_price=fill_price, filters=filters,
+                          depth=depth if self.DESK_GUARDS else None,
+                          max_depth_bps=max_depth if max_depth is not None else 35.0, fill_info=fill_info)
 
     def submit(self, now, strategy, context, idea, *, risk_pct=None, delayed=False, atomic=True,
                leverage=1, margin_mode="CROSS", target_margin_usd=None, trailing_stop_pct=None,
-               fill_price=None, exclude_order=None, tp1=None, telemetry=None):
+               fill_price=None, exclude_order=None, tp1=None, telemetry=None, depth=None):
         quote = context.quote
         if idea.direction not in {"LONG", "SHORT"} or (idea.direction == "SHORT" and quote.market_type == "spot"):
             raise ValueError("invalid strategy direction for market")
@@ -439,14 +507,16 @@ class Paper:
                 db.execute("UPDATE signals SET status='EXPIRED',rejection_reason=? WHERE id=?",
                            ("STALE_OR_PRE_CLOSE_QUOTE", signal_id))
                 return "EXPIRED"
+            fill_info = {}
             if (leverage == 1 and margin_mode == "CROSS" and risk_pct is None and target_margin_usd is None
-                    and fill_price is None and exclude_order is None):
+                    and fill_price is None and exclude_order is None and depth is None):
                 # The frozen replay overrides allocation with the original three-argument signature.
                 order, reason = self.allocation(quote, idea, now)
             else:
                 order, reason = self.allocation(quote, idea, now, risk_pct, leverage=leverage,
                                                 margin_mode=margin_mode, target_margin_usd=target_margin_usd,
-                                                fill_price=fill_price, exclude_order=exclude_order)
+                                                fill_price=fill_price, exclude_order=exclude_order, depth=depth,
+                                                fill_info=fill_info)
             if reason:
                 db.execute("UPDATE signals SET status='REJECTED_RISK',rejection_reason=? WHERE id=?",
                            (reason, signal_id))
@@ -479,12 +549,16 @@ class Paper:
                     db, position.lastrowid, info.get("proposal"), quote, info.get("meta"), now,
                     risk_unit=sign * (price - stop_fill) + fee_rate * (price + stop_fill),
                     sizing_mode="MARGIN_USD" if target_margin_usd is not None else "RISK_PCT",
-                    reference=info.get("reference", idea.entry), season_id=self.season_id)
+                    reference=info.get("reference", idea.entry), season_id=self.season_id,
+                    realism={**fill_info, "venue_divergence_pct_entry": info.get("divergence_pct")}
+                    if quote.market_type in ("spot", "perp") else None)
             if tp1 is not None:
                 db.execute("UPDATE paper_positions SET tp1_price=?,tp1_close_pct=?,auto_breakeven_on_tp1=? WHERE id=?",
                            (tp1["tp1_price"], tp1["tp1_close_pct"], int(tp1["auto_breakeven_on_tp1"]), position.lastrowid))
             db.execute("UPDATE signals SET status='EXECUTED' WHERE id=?", (signal_id,))
             note = repr(fee)
+            if fill_info.get("fill_model") == "orderbook_walk":
+                note += f" fill_model=orderbook_walk depth_slippage_bps={fill_info['simulated_depth_slippage_bps']!r}"
             if leverage != 1 or margin_mode != "CROSS":
                 note += (f" margin_mode={margin_mode} leverage={leverage} margin_usd={margin!r}"
                          f" liquidation_price={liq!r}")
@@ -577,7 +651,8 @@ class Paper:
               breakeven_price=breakeven, previous_stop=stop, new_stop=moved if moved is not None else stop)
         return "PARTIAL_CLOSE"
 
-    def on_quote(self, quote, *, delayed=False, manual=False, close_pct=100.0, atomic=True, liquidation_at=None):
+    def on_quote(self, quote, *, delayed=False, manual=False, close_pct=100.0, atomic=True, liquidation_at=None,
+                 depth=None):
         if manual and (type(close_pct) not in (int, float) or not 10 <= close_pct <= 100):
             raise ValueError("close_pct must be from 10 to 100")
         now = quote.received_ts_ms if liquidation_at is None else liquidation_at
@@ -609,6 +684,14 @@ class Paper:
                 self.db.execute("UPDATE paper_positions SET liquidation_price=? WHERE id=?", (liq, p["id"]))
             stop, trailed = (self.ratchet_stop(p, touch, sign) if self.has_partials else (p["stop_loss"], False))
             exit_price = touch * (1 - sign * self.slip)
+            if depth is not None and manual and self.DESK_GUARDS:
+                from .exchange_rules import book_side, walk_orderbook
+
+                # A requested close walks the live book; automatic stops keep the modeled fill.
+                side = "SELL" if sign == 1 else "BUY"
+                walked = walk_orderbook(book_side(depth, side), p["qty"] * close_pct / 100, side)
+                if walked.fillable:
+                    exit_price = walked.vwap_price
             gross = sign * (exit_price - p["entry_price"]) * p["qty"]
             fees = p["fees_usd"] + exit_price * p["qty"] * self.fee(p["market_type"])
             net = math.fsum((gross, p["funding_usd"], -fees))

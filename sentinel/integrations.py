@@ -19,11 +19,17 @@ from .paper import records, transaction
 from .polling import bounded_body
 from .radar_feeds import CORE, DEFAULT_MOVER_EXCLUSIONS, fetch_equity
 from .sec import FILINGS, sec_headers
+from .venues.base import VenueError
 
-KINDS = {"rss_feed", "sec_edgar", "telegram", "webhook", "equity_watchlist", "mover_exclude", "llm_provider"}
-SINGLETONS = {"sec_edgar", "telegram", "llm_provider"}
+KINDS = {"rss_feed", "sec_edgar", "telegram", "webhook", "equity_watchlist", "mover_exclude", "llm_provider",
+         "binance_demo", "alpaca_paper"}
+SINGLETONS = {"sec_edgar", "telegram", "llm_provider", "binance_demo", "alpaca_paper"}
+VENUE_KINDS = {"binance_demo", "alpaca_paper"}
+VENUE_ENV = {"binance_demo": ("BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"),
+             "alpaca_paper": ("ALPACA_PAPER_API_KEY", "ALPACA_PAPER_API_SECRET")}
 URL_KINDS = {"rss_feed", "webhook"}
-SECRET_ENV = ("SEC_USER_AGENT", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+SECRET_ENV = ("SEC_USER_AGENT", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "BINANCE_DEMO_API_KEY",
+              "BINANCE_DEMO_API_SECRET", "ALPACA_PAPER_API_KEY", "ALPACA_PAPER_API_SECRET")
 NAME = re.compile(r"[\w .,&()'’+\-–]{1,80}")
 LLM_CONFIG_FIELDS = ("base_url", "model", "allow_local_gateway", "max_calls_per_hour", "timeout_sec")
 LOOPBACK_GATEWAY = {"127.0.0.1", "localhost", "::1"}
@@ -256,6 +262,9 @@ def credentials_for(row, secrets, env):
         return {"token": env.get("TELEGRAM_BOT_TOKEN"), "chat_id": env.get("TELEGRAM_CHAT_ID")}
     if row["kind"] == "sec_edgar":
         return {"user_agent": env.get("SEC_USER_AGENT")}
+    if row["kind"] in VENUE_ENV:
+        key, secret = VENUE_ENV[row["kind"]]
+        return {"api_key": env.get(key), "api_secret": env.get(secret)}
     return {}
 
 
@@ -279,6 +288,9 @@ def configured(row, credentials):
 
         valid = Credentials.from_values(value, credentials.get("chat_id")) is not None
         return valid, mask_secret(value) if valid else None
+    if row["kind"] in VENUE_KINDS:
+        ready = bool(credentials.get("api_key") and credentials.get("api_secret"))
+        return ready, mask_secret(credentials.get("api_key")) if ready else None
     if row["kind"] == "sec_edgar":
         identity = sec_identity(row, credentials)
         return bool(identity), "••••@••••" if identity else None
@@ -321,6 +333,8 @@ def seed_defaults(db, config, now):
         ("rss_feed", name, {"url": url}) for name, url in config.get("news", {}).get("feeds", {}).items()
     ] + [("sec_edgar", "SEC EDGAR 8-K", {"app_name": "SentinelEngine/1.0"}),
          ("telegram", "Telegram Alerts", {})]
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='venue_orders'").fetchone():
+        defaults += [("binance_demo", "Binance Demo Trading", {}), ("alpaca_paper", "Alpaca Paper Trading", {})]
     defaults.extend(("equity_watchlist", symbol, {"symbol": symbol}) for symbol in CORE)
     exclusions = DEFAULT_MOVER_EXCLUSIONS | set(config.get("mover_exclude_symbols", ()))
     defaults.extend(("mover_exclude", symbol, {"symbol": symbol}) for symbol in sorted(exclusions))
@@ -330,9 +344,9 @@ def seed_defaults(db, config, now):
             key = kind + ":" + name
             if key not in keys:
                 db.execute("""
-                    INSERT OR IGNORE INTO integrations(kind,name,config_json,created_ts_ms,updated_ts_ms)
-                    VALUES (?,?,?,?,?)
-                """, (kind, name, json.dumps({**value, "_system_key": key}), now, now))
+                    INSERT OR IGNORE INTO integrations(kind,name,enabled,config_json,created_ts_ms,updated_ts_ms)
+                    VALUES (?,?,?,?,?,?)
+                """, (kind, name, int(kind not in VENUE_KINDS), json.dumps({**value, "_system_key": key}), now, now))
 
 
 def get_row(db, ident):
@@ -412,6 +426,14 @@ def validate_change(payload, existing=None):
             new_secret["token"] = text_value(incoming["token"], re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{8,150}"), "Enter a valid bot token.")
         if incoming.get("chat_id"):
             new_secret["chat_id"] = text_value(incoming["chat_id"], re.compile(r"(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{1,64})"), "Enter a valid chat ID.")
+    elif kind in VENUE_KINDS:
+        if incoming not in (None, "", {}):
+            if type(incoming) is not dict or set(incoming) - {"api_key", "api_secret"}:
+                raise ValueError("Enter the demo API key and secret.")
+            for field in ("api_key", "api_secret"):
+                if incoming.get(field):
+                    new_secret[field] = text_value(incoming[field], re.compile(r"[A-Za-z0-9_\-]{8,256}"),
+                                                   "Enter a valid demo API key and secret.")
     elif kind == "sec_edgar":
         if "app_name" in change:
             config["app_name"] = text_value(change["app_name"], re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,79}"), "Enter a valid SEC app name.")
@@ -429,6 +451,28 @@ def validate_change(payload, existing=None):
             pattern = r"[A-Z][A-Z0-9.\-]{0,14}" if kind == "equity_watchlist" else r"[A-Z0-9]{2,20}USDT"
             config["symbol"] = text_value(value, re.compile(pattern), "Enter a valid symbol.")
     return kind, name, enabled, config, clear, new_secret
+
+
+def make_adapter(kind, session, credentials):
+    from .venues.alpaca_paper import AlpacaPaper
+    from .venues.binance_demo import BinanceDemo
+
+    cls = BinanceDemo if kind == "binance_demo" else AlpacaPaper
+    return cls(session, credentials.get("api_key"), credentials.get("api_secret"))
+
+
+def venue_adapters(db, secret_file, session):
+    """Adapters for the enabled demo venues that have credentials. Never live hosts."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='venue_orders'").fetchone():
+        return {}
+    values, env = read_secrets(secret_file), legacy_env(secret_file)
+    out = {}
+    for kind in sorted(VENUE_KINDS):
+        for row in integration_rows(db, kind, enabled=True):
+            credentials = credentials_for(row, values, env)
+            if configured(row, credentials)[0]:
+                out[kind] = make_adapter(kind, session, credentials)
+    return out
 
 
 def audit_management(db, now, event, entity, ident, summary, details):
@@ -478,6 +522,8 @@ def edit_integration(db, path, op, ident, payload):
                 merged = {**merged, **new_secret}
                 if kind == "telegram" and not (merged.get("chat_id") and merged.get("token")):
                     raise ValueError("Enter both the Telegram bot token and chat ID.")
+                if kind in VENUE_KINDS and not (merged.get("api_key") and merged.get("api_secret")):
+                    raise ValueError("Enter both the demo API key and secret.")
                 reference = uuid4().hex
                 values[reference] = merged
                 config.pop("_ignore_environment", None)
@@ -549,8 +595,16 @@ async def test_connection(row, credentials, config):
                 await webhook_ping(session, credentials["url"], {"event": "sentinel.connection_test", "paper": True})
             elif kind == "equity_watchlist":
                 await fetch_equity(session, config["macro"]["urls"], public["symbol"])
+            elif kind in VENUE_KINDS:
+                adapter = make_adapter(kind, session, credentials)
+                state = await adapter.test_connection()
+                if kind == "binance_demo":
+                    return "ok", f"Binance Demo connected. Virtual balance {state['balance_usdt']:,.2f} USDT."
+                return "ok", f"Alpaca Paper connected. Paper equity ${state['equity']:,.2f}."
             else:
                 return "ok", "The symbol is valid. It is muted when this entry is enabled."
+    except VenueError as error:
+        return "error", str(error)
     except (aiohttp.ClientError, OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
         return "error", OFFLINE_ERROR
     descriptions = {"telegram": "Telegram accepted the bot token. No chat message was sent.",

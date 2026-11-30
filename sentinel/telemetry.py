@@ -67,7 +67,7 @@ def _funding(db, symbol, now):
 
 
 def capture_entry_telemetry(db, position_id, proposal, quote, meta, now, *, risk_unit, sizing_mode="RISK_PCT",
-                            reference=None, season_id=None):
+                            reference=None, season_id=None, realism=None):
     """Freeze the entry context. risk_unit is the fee- and slippage-inclusive loss per unit at the stop."""
     position = records(db, "SELECT * FROM paper_positions WHERE id=?", (position_id,))[0]
     sign = 1 if position["direction"] == "LONG" else -1
@@ -126,6 +126,10 @@ def capture_entry_telemetry(db, position_id, proposal, quote, meta, now, *, risk
         "indicator_contributions_json": json.dumps(_contributions(db, proposal["id"] if proposal is not None else None),
                                                    allow_nan=False),
     }
+    if realism and any(row[1] == "fill_model" for row in db.execute("PRAGMA table_info(trade_telemetry)")):
+        values.update(fill_model=realism.get("fill_model"),
+                      simulated_depth_slippage_bps=realism.get("simulated_depth_slippage_bps"),
+                      venue_divergence_pct_entry=realism.get("venue_divergence_pct_entry"))
     db.execute(f"INSERT INTO trade_telemetry ({','.join(values)}) VALUES ({','.join('?' * len(values))})",
                tuple(values.values()))
     return values

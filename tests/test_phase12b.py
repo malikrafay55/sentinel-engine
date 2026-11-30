@@ -53,7 +53,7 @@ def test_v4_rebuild_preserves_ids_constraints_and_audit(tmp_path):
                 new = [row for row in new if row[0] not in {"margin_mode", "default_leverage", "daily_loss_limit_pct",
                                                             "weekly_loss_limit_pct", "max_same_direction_crypto",
                                                             "telegram_commands_enabled", "regime_risk_scaling_enabled",
-                                                            "risk_off_scale_factor", "auto_self_improve_enabled", "learning_apply_mode", "learning_cycle_trades", "graduation_target_trades"}]
+                                                            "risk_off_scale_factor", "auto_self_improve_enabled", "learning_apply_mode", "learning_cycle_trades", "graduation_target_trades", "venue_mirror_mode", "max_depth_slippage_bps", "max_venue_divergence_pct", "reconcile_auto_pause_on_drift"}]
             assert [row[:len(old[0])] for row in new] == old, name
         assert db.execute("SELECT margin_mode,leverage,margin_used_usd,liquidation_price FROM paper_positions").fetchone() == (
             "CROSS",1,200,None)

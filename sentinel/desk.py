@@ -139,7 +139,8 @@ def control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open_posit
                  "margin_mode", "default_leverage", "daily_loss_limit_pct", "weekly_loss_limit_pct",
                  "max_same_direction_crypto", "telegram_commands_enabled", "regime_risk_scaling_enabled",
                  "risk_off_scale_factor", "auto_self_improve_enabled", "learning_apply_mode", "learning_cycle_trades",
-                 "graduation_target_trades"},
+                 "graduation_target_trades", "venue_mirror_mode", "max_depth_slippage_bps", "max_venue_divergence_pct",
+                 "reconcile_auto_pause_on_drift"},
         "approve": {"risk_pct", "margin_usd", "stop_loss", "take_profit", "note", "leverage", "margin_mode",
                     "order_type", *TP1_FIELDS}, "reject": {"note"}, "close": {"close_pct", "note"},
         "modify": {"stop_loss", "take_profit", "move_to_breakeven", "trailing_stop_pct", "note", *TP1_FIELDS},
@@ -178,6 +179,14 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
             raise ValueError("auto_self_improve_enabled must be true or false")
         if "learning_apply_mode" in payload and payload["learning_apply_mode"] not in ("ADVISORY", "AUTO_APPLY"):
             raise ValueError("learning_apply_mode must be ADVISORY or AUTO_APPLY")
+        if "venue_mirror_mode" in payload and payload["venue_mirror_mode"] not in ("SIM_ONLY", "SHADOW_MIRROR"):
+            raise ValueError("venue_mirror_mode must be SIM_ONLY or SHADOW_MIRROR")
+        if "reconcile_auto_pause_on_drift" in payload and type(payload["reconcile_auto_pause_on_drift"]) is not bool:
+            raise ValueError("reconcile_auto_pause_on_drift must be true or false")
+        if "max_depth_slippage_bps" in payload:
+            number(payload, "max_depth_slippage_bps", None, 5, 200)
+        if "max_venue_divergence_pct" in payload:
+            number(payload, "max_venue_divergence_pct", None, .1, 5)
         for key, low, high in (("learning_cycle_trades", 10, 50), ("graduation_target_trades", 150, 500)):
             if key in payload and (type(payload[key]) is not int or not low <= payload[key] <= high):
                 raise ValueError(f"{key} must be a whole number from {low} to {high}")

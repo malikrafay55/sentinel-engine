@@ -63,6 +63,9 @@ def watchdog_view(db):
     return {"open_count": sum(row["status"] == "OPEN" for row in rows), "incidents": rows}
 
 
+EXTERNAL_KEYS = frozenset({"VENUE_DRIFT", "NAKED_POSITION", "PRICE_DIVERGENCE"})
+
+
 class Watchdog:
     def __init__(self, store, sender=None, *, started_ts_ms=None, **limits):
         self.store = store
@@ -131,8 +134,10 @@ class Watchdog:
         tripped = self.checks(now)
         alerts = []
         with transaction(self.db):
+            # Venue and price-sanity incidents belong to reconciliation and the entry guard, not to this cycle.
             open_rows = {row["check_key"]: dict(row) for row in records(
-                self.db, "SELECT id,check_key,severity FROM watchdog_incidents WHERE status='OPEN'")}
+                self.db, "SELECT id,check_key,severity FROM watchdog_incidents WHERE status='OPEN'")
+                if row["check_key"] not in EXTERNAL_KEYS}
             for key, (severity, summary, details) in tripped.items():
                 current = open_rows.get(key)
                 if current is None:

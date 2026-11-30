@@ -61,6 +61,7 @@ def test_migrations_are_idempotent_and_use_required_pragmas(tmp_path):
                 (17, "017_phase15c_watchdog.sql"),
                 (18, "018_phase16a_causal_telemetry.sql"),
                 (19, "019_phase16b_self_learning.sql"),
+                (20, "020_phase17_execution_realism.sql"),
             ]
             tables = db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall()
             assert set(tables) == {(name,) for name in (
@@ -70,7 +71,7 @@ def test_migrations_are_idempotent_and_use_required_pragmas(tmp_path):
                 "runtime_settings", "equity_quotes", "trade_proposals", "audit_log",
                 "radar_crypto_movers", "position_close_requests", "radar_scans", "proposal_outcomes",
                 "integrations", "signal_indicators", "core_perp_deltas", "llm_triage_cache", "llm_triage_calls", "position_partials",
-                "funding_schedule", "paper_seasons", "price_alerts", "pending_orders", "perp_funding_snapshots", "watchdog_incidents", "trade_telemetry", "policy_revisions", "setup_bucket_rules",
+                "funding_schedule", "paper_seasons", "price_alerts", "pending_orders", "perp_funding_snapshots", "watchdog_incidents", "trade_telemetry", "policy_revisions", "setup_bucket_rules", "exchange_filters", "venue_orders", "reconciliation_runs",
             )}
 
 
@@ -94,10 +95,11 @@ def test_failed_migration_rolls_back(tmp_path, store):
     (tmp_path / "017_phase15c_watchdog.sql").write_text("SELECT 1;")
     (tmp_path / "018_phase16a_causal_telemetry.sql").write_text("SELECT 1;")
     (tmp_path / "019_phase16b_self_learning.sql").write_text("SELECT 1;")
-    (tmp_path / "020_broken.sql").write_text("CREATE TABLE partial(id INT); BROKEN SQL;")
+    (tmp_path / "020_phase17_execution_realism.sql").write_text("SELECT 1;")
+    (tmp_path / "021_broken.sql").write_text("CREATE TABLE partial(id INT); BROKEN SQL;")
     with pytest.raises(sqlite3.OperationalError):
         migrate(store.db, tmp_path)
-    assert store.db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (19,)
+    assert store.db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (20,)
     assert store.db.execute("SELECT name FROM sqlite_schema WHERE name='partial'").fetchone() is None
 
 
@@ -166,7 +168,7 @@ def test_prune_respects_age_and_boundary(store):
                         "https://example.org/news", timestamp, NOW, "[]", "")
         store.poll("news", timestamp, [news], [], True)
     assert store.prune(NOW) == {"crypto_quotes": 1, "macro_quotes": 1, "news_items": 1,
-                               "paper_periodic_marks": 0, "regime_snapshots": 0, "equity_quotes": 0, "radar_scans": 0,
+                               "paper_periodic_marks": 0, "regime_snapshots": 0, "equity_quotes": 0, "reconciliation_runs": 0, "radar_scans": 0,
                                "llm_triage_cache": 0, "llm_triage_calls": 0}
     assert not any(store.prune(NOW).values())
     stale = NewsItem("0" * 64, "feed", "old", "https://example.org/old",
