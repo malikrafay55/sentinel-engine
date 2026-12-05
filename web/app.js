@@ -337,6 +337,7 @@ function renderGlobal() {
   const closed = snapshot.regime?.details?.us_core_session_open === false;
   text("mode-badge", {MANUAL: "Manual", AUTO: "Auto", PAUSED: "Paused"}[mode] ?? "—");
   $("mode-badge").classList.toggle("live", mode === "AUTO");
+  $("mode-badge").classList.toggle("amber", mode === "PAUSED");
   const label = {RISK_ON: "Risk-On", RISK_OFF: "Risk-Off", MARKET_CLOSED: "Market Closed", NEUTRAL: "Neutral"}[regime];
   text("regime-badge", [label, closed && regime !== "MARKET_CLOSED" ? "Market Closed" : ""].filter(Boolean).join(" · "));
   const vol = snapshot.regime?.vol_state;
