@@ -186,6 +186,7 @@ h3 { font-size:13px; font-weight:550; }
 .badge { display:inline-flex; align-items:center; gap:4px; color:var(--muted); border-radius:999px; background:#ffffff08; padding:2px 6px; font-size:10px; white-space:nowrap; }
 .well,.health,.feed-item { background:var(--elevated); border-radius:12px; }
 .table-scroll { overflow:auto; max-width:100%; }
+.performance-setup,.performance-coverage { min-width:9rem; white-space:normal; overflow-wrap:anywhere; }
 .scroll-card { max-height:395px; overflow:auto; scrollbar-color:#303039 var(--surface); }
 table { border-collapse:collapse; width:100%; text-align:left; font-size:12px; }
 th,td { padding:8px 7px; border-bottom:1px solid var(--line); white-space:nowrap; }
@@ -402,7 +403,7 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .quality-facts { margin-top:8px; }
 .quality-facts dd small { display:block; margin:2px 0 0; }
 .readiness-table { width:100%; margin-top:6px; }
-.readiness-table td:last-child { overflow-wrap:anywhere; }
+.readiness-table td { white-space:normal; overflow-wrap:anywhere; }
 .review-cell { max-width:220px; overflow-wrap:anywhere; }
 #trade-review { width:min(480px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; }
 #trade-review .facts { margin:8px 0; }

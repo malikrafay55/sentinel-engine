@@ -25,6 +25,10 @@ SCORE_STEP, SCORE_BOUNDS, KEEP_SHARE = 2, (65, 92), 0.40
 ATR_STEP, ATR_BOUNDS = 0.1, (1.0, 2.5)
 HOLDOUT_MIN, HOLDOUT_EDGE, STREAK_SLACK = 5, 0.02, 1
 ROLLBACK_N, ROLLBACK_GAP, ROLLBACK_FLOOR = 15, 0.35, -4.5
+EVALUATION_CRITERIA = {"minimum_trades": HOLDOUT_MIN, "minimum_edge_r": HOLDOUT_EDGE,
+                       "allowed_extra_consecutive_losses": STREAK_SLACK}
+ROLLBACK_CRITERIA = {"comparison_trades": ROLLBACK_N, "mean_shortfall_r": ROLLBACK_GAP,
+                     "total_loss_floor_r": ROLLBACK_FLOOR}
 RADAR_TRIGGERS = ("CATALYST", "CONFLUENCE", "MOVER", "TECHNICAL")
 
 
@@ -370,7 +374,8 @@ def run_learning_cycle(db, now, *, force=False):
         accepted = bool(changes) and cand_hold["trades"] >= HOLDOUT_MIN and cand_hold["avg_net_r"] is not None and (
             cur_hold["avg_net_r"] is None or cand_hold["avg_net_r"] >= cur_hold["avg_net_r"] + HOLDOUT_EDGE) and (
             cand_hold["max_consecutive_losses"] <= cur_hold["max_consecutive_losses"] + STREAK_SLACK)
-        validation["accepted"] = accepted
+        validation.update(accepted=accepted, evaluation_criteria=EVALUATION_CRITERIA,
+                          rollback_criteria=ROLLBACK_CRITERIA)
         result["validation"] = validation
         if not accepted:
             result["reason"] = ("No parameter moved enough to change" if not changes
@@ -423,6 +428,12 @@ def _activate(db, ident, now, actor, event="POLICY_ACTIVATED"):
         raise Conflict("This revision is already active.")
     if target["status"] == "REJECTED":
         raise Conflict("Rejected revisions cannot be activated.")
+    if target["origin"] == "LEARNER" and not (
+        target["validation"].get("accepted") is True
+        and target["validation"].get("evaluation_criteria") == EVALUATION_CRITERIA
+        and target["validation"].get("rollback_criteria") == ROLLBACK_CRITERIA
+    ):
+        raise Conflict("This learned revision needs a fresh learning cycle with recorded evaluation and rollback criteria.")
     previous = active_revision(db)
     if previous:
         db.execute("UPDATE policy_revisions SET status='SUPERSEDED',deactivated_ts_ms=? WHERE id=?", (now, previous["id"]))
@@ -456,15 +467,17 @@ def check_policy_rollback(db, now, notify=None):
     active = active_revision(db)
     if not active or active["origin"] != "LEARNER" or active["parent_revision_id"] is None:
         return None
+    criteria = active["validation"].get("rollback_criteria", ROLLBACK_CRITERIA)
+    minimum, gap, floor = (criteria[key] for key in ("comparison_trades", "mean_shortfall_r", "total_loss_floor_r"))
     mine = telemetry_rows(db, 10**9, revision_id=active["id"])
     total = math.fsum(row["realized_r"] for row in mine)
-    if len(mine) < ROLLBACK_N and total >= ROLLBACK_FLOOR:
+    if len(mine) < minimum and total >= floor:
         return None
     parent_rows = telemetry_rows(db, 10**9, revision_id=active["parent_revision_id"])
     own_avg = total / len(mine) if mine else None
     parent_avg = mean(row["realized_r"] for row in parent_rows)
-    worse = own_avg is not None and parent_avg is not None and len(mine) >= ROLLBACK_N and own_avg < parent_avg - ROLLBACK_GAP
-    if not (worse or total < ROLLBACK_FLOOR):
+    worse = own_avg is not None and parent_avg is not None and len(mine) >= minimum and own_avg < parent_avg - gap
+    if not (worse or total < floor):
         return None
     parent = revision(db, active["parent_revision_id"])
     db.execute("UPDATE policy_revisions SET status='ROLLED_BACK',deactivated_ts_ms=? WHERE id=?", (now, active["id"]))

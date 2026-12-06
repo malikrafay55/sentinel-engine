@@ -203,6 +203,19 @@
     <section id="view-journal" class="workspace" role="tabpanel" aria-labelledby="tab-journal" hidden>
       <div class="page-head"><h1>Journal</h1><a id="weekly-review" class="button" href="/api/export/weekly-review?days=7" download>Weekly Review (.md)</a></div>
       <div class="bento">
+        <article class="card s12" id="paper-performance-card" hidden>
+          <div class="card-head"><h2>AUTO vs. Manual Paper Results</h2><button id="freeze-performance" class="button" type="button" disabled>Freeze Baseline</button></div>
+          <p class="meta" id="paper-performance-status" role="status"></p>
+          <div class="table-scroll" tabindex="0" aria-label="Scrollable paper performance results">
+            <table aria-label="Paper results by setup"><thead><tr>
+              <th>Window</th><th>Mode</th><th>Setup</th><th>Coverage</th><th class="num">Trades</th>
+              <th class="num">Gross</th><th class="num">Fees</th><th class="num">Funding</th>
+              <th class="num">Net</th><th class="num">Drawdown</th><th class="num">Avg R</th>
+              <th class="num">Depth slippage</th><th class="num">Change in Avg R</th>
+            </tr></thead><tbody id="paper-performance-body"></tbody></table>
+          </div>
+          <p class="meta">Drawdown uses cumulative closed-trade P&amp;L. Depth slippage is shown where measured and is already reflected in fills.</p>
+        </article>
         <article class="card s12" id="fidelity-card" hidden>
           <div class="card-head"><h2>Sim vs. Exchange Demo Fidelity &amp; Sync Status</h2><button id="reconcile-run" class="button" type="button">Check Sync Now</button></div>
           <dl class="facts fidelity-facts">

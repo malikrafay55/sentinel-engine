@@ -23,6 +23,9 @@ from test_paper import CONFIG, store  # noqa: F401
 from test_phase12b import mover
 from test_phase13b_active_desk import action_headers
 
+VALIDATED = {"accepted": True, "evaluation_criteria": learner.EVALUATION_CRITERIA,
+             "rollback_criteria": learner.ROLLBACK_CRITERIA}
+
 HOUR = 3_600_000
 KEY = "MOVER|crypto|SHORT|RISK_ON"
 
@@ -233,7 +236,7 @@ def test_automatic_rollback_restores_parent(store):
                "auto_min_score": parent["params"]["auto_min_score"] + 2}
     with transaction(store.db):
         child = learner._insert_revision(store.db, now, status="PROPOSED", origin="LEARNER", parent=base, sample=40,
-                                         params=learned, diff={}, validation={}, summary="test learner revision")
+                                         params=learned, diff={}, validation=VALIDATED, summary="test learner revision")
     activate_revision(store.db, child, now + 1)
     assert indicators(store.db)["volume_surge"]["weight"] == weights["volume_surge"] + 3
     with store.db:
@@ -268,7 +271,7 @@ def test_deep_loss_rolls_back_early_and_http_controls(store):
     with transaction(store.db):
         base = ensure_baseline_revision(store.db, now)
         child = learner._insert_revision(store.db, now, status="PROPOSED", origin="LEARNER", parent=base, sample=40,
-                                         params=active_revision(store.db)["params"], diff={}, validation={}, summary="x")
+                                         params=active_revision(store.db)["params"], diff={}, validation=VALIDATED, summary="x")
         other = learner._insert_revision(store.db, now, status="PROPOSED", origin="LEARNER", parent=base, sample=40,
                                          params=active_revision(store.db)["params"], diff={}, validation={}, summary="y")
 
@@ -278,6 +281,7 @@ def test_deep_loss_rolls_back_early_and_http_controls(store):
             for path, headers in ((f"/api/learning/revisions/{child}/activate", False),
                                   (f"/api/learning/revisions/{child}/activate", True),
                                   (f"/api/learning/revisions/{child}/activate", True),
+                                  (f"/api/learning/revisions/{other}/activate", True),
                                   (f"/api/learning/revisions/{other}/reject", True),
                                   (f"/api/learning/revisions/{other}/reject", True),
                                   ("/api/learning/revisions/999/activate", True), ("/api/learning/run", True)):
@@ -285,7 +289,7 @@ def test_deep_loss_rolls_back_early_and_http_controls(store):
                                        headers=action_headers(server) if headers else {}) as response:
                     out.append(response.status)
             return out
-    assert asyncio.run(calls()) == [403, 200, 409, 200, 409, 404, 200]
+    assert asyncio.run(calls()) == [403, 200, 409, 409, 200, 409, 404, 200]
     with store.db:
         for i in range(5):
             add_trade(store.db, 950 + i, r=-1.0, closed=now + 10 + i, revision=child)
