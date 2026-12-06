@@ -114,5 +114,5 @@ def test_ci_workflow_runs_every_required_gate():
     triggers = workflow[True]
     assert triggers["push"]["branches"] == ["main"] and "pull_request" in triggers
     steps = "\n".join(step.get("run", "") + step.get("uses", "") for step in workflow["jobs"]["test"]["steps"])
-    for gate in ("pip check", "pytest -q", "--check-migrations", "node --check web/app.js", "git ls-files"):
+    for gate in ("pip check", "pytest -q", "--check-migrations", "node --check web/app.js", "node --check web/freshness.js", "node --test tests/js/", "git ls-files"):
         assert gate in steps
