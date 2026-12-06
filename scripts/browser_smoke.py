@@ -147,13 +147,17 @@ async def run_browser(path, kind, report):
                     await page.click("#tab-settings")
                     await page.wait_for_selector("#engine-fields:not([disabled])")
                     await page.click("[data-mode='PAUSED']")
+                    await page.fill("#max-auto", "35")
                     await page.click("#save-engine")
                     await page.wait_for_function("document.querySelector('#mode-badge').textContent === 'Paused'",
                                                  timeout=10000)
                     with closing(sqlite3.connect(path)) as db:
                         saved = json.loads(db.execute(
                             "SELECT value_json FROM runtime_settings WHERE key='execution_mode'").fetchone()[0])
+                        cap = json.loads(db.execute(
+                            "SELECT value_json FROM runtime_settings WHERE key='auto_max_daily_trades'").fetchone()[0])
                     check("settings write saved PAUSED", saved == "PAUSED", saved)
+                    check("daily AUTO cap saved at 35", cap == 35, str(cap))
                     await page.reload()
                     await page.wait_for_function("document.querySelector('#stream-text').textContent === 'Live'",
                                                  timeout=20000)

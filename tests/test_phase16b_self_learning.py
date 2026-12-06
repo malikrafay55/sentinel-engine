@@ -66,6 +66,16 @@ def test_migration_019_widens_auto_cap_and_adds_learning_tables(tmp_path):
             db.execute("INSERT INTO setup_bucket_rules(bucket_key,action,updated_ts_ms) VALUES ('a|b','SUPPRESSED',1)")
 
 
+def test_current_auto_cap_can_save_35_and_rejects_36(store):
+    now = utc_ms()
+    assert control(store.db, now, "mode", 0, {"auto_max_daily_trades": 35})["auto_max_daily_trades"] == 35
+    with pytest.raises(ValueError, match="integer from 0 to 35"):
+        control(store.db, now + 1, "mode", 0, {"auto_max_daily_trades": 36})
+    with pytest.raises(sqlite3.IntegrityError):
+        store.db.execute("UPDATE runtime_settings SET value_json='36' WHERE key='auto_max_daily_trades'")
+    assert store.db.execute("SELECT value_json FROM runtime_settings WHERE key='auto_max_daily_trades'").fetchone() == ("35",)
+
+
 def add_trade(db, ident, *, r, closed, trigger="MOVER", asset="crypto", direction="SHORT", macro="RISK_ON",
               contributions=None, composite=80.0, revision=None, exit_reason="TAKE_PROFIT", reversed_=None, mae=-.5, mfe=1.0):
     db.execute("INSERT INTO signals VALUES (?,100,'f','1',?,'binance','perp',?,'EXECUTED',100,98,104,.5,'f',"

@@ -160,6 +160,8 @@ def apply_control(db, now, action, ident, payload, *, max_risk_pct=1.0, max_open
         if not isinstance(mode, str) or mode not in MODES:
             raise ValueError("invalid execution_mode")
         auto_cap = 15 if "auto_self_improve_enabled" in before else 5
+        if db.execute("SELECT 1 FROM schema_migrations WHERE version=22").fetchone():
+            auto_cap = 35
         for key, maximum in (("auto_min_score", 100), ("auto_max_daily_trades", auto_cap)):
             if key in payload and (type(payload[key]) is not int or not 0 <= payload[key] <= maximum):
                 raise ValueError(f"{key} must be an integer from 0 to {maximum}")
