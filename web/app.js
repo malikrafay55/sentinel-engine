@@ -30,6 +30,10 @@ let reconnectTimer = null;
 let reconnectStep = 0;
 let reconnectCount = 0;
 let marketFilter = null;
+let lastConfirmReceipt = null;
+const pageStarted = Date.now();
+const { deskFreshness, blockedWhenStale, freshnessLabel } = window.SentinelFreshness;
+const STALE_ACTION_ERROR = "Dashboard data is stale. Retry and wait for a fresh snapshot before placing or changing a trade.";
 const pendingOutcomes = new Map();
 
 const number = (value, digits = 2, signed = false) => Number.isFinite(value)
@@ -169,6 +173,7 @@ function confirmAction(title, summary, label, danger = false) {
 }
 
 async function post(path, payload) {
+  if (blockedWhenStale(path) && !deskState().fresh) throw Error(STALE_ACTION_ERROR);
   const response = await fetch(path, { method: "POST", headers: {
     "Content-Type": "application/json", "X-Sentinel-Action": "1",
   }, body: JSON.stringify(payload) });
@@ -179,9 +184,45 @@ async function post(path, payload) {
 
 function setStream(state) {
   streamState = state;
-  text("stream-text", state);
-  $("stream-badge").className = "status " + lower(state);
+  renderFreshness();
   renderDiagnostics();
+}
+
+function deskState() {
+  return deskFreshness({ nowMs: Date.now(), online: navigator.onLine !== false, startedMs: pageStarted,
+    lastConfirmMs: lastConfirmReceipt, streamOpen: streamState === "Live" && source?.readyState === EventSource.OPEN });
+}
+
+function confirmSnapshot() {
+  lastConfirmReceipt = Date.now();
+  renderFreshness();
+}
+
+const freshnessTone = { Live: "live", Syncing: "syncing", Reconnecting: "reconnecting", Stale: "reconnecting", Disconnected: "rose" };
+let freshnessSignature = "";
+
+function renderFreshness() {
+  const view = deskState();
+  const label = freshnessLabel(view);
+  const staleData = lastConfirmReceipt !== null && !view.fresh;
+  const signature = label + "|" + view.retry + "|" + staleData;
+  if (signature === freshnessSignature) return view;
+  freshnessSignature = signature;
+  text("stream-text", label);
+  $("stream-badge").className = "status " + freshnessTone[view.state];
+  $("stream-badge").title = view.ageMs === null ? "No snapshot received yet"
+    : "Last confirmed snapshot " + duration(view.ageMs / 1000, true) + " ago";
+  $("stream-retry").hidden = !view.retry;
+  document.body.dataset.freshness = staleData ? "stale" : view.fresh ? "fresh" : "waiting";
+  return view;
+}
+
+function retryStream() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  reconnectStep = 0;
+  connect();
+  refresh(true);
 }
 
 function renderDiagnostics() {
@@ -226,6 +267,7 @@ async function refresh(manual = false) {
         if (!response.ok) throw Error("HTTP " + response.status);
         acceptSnapshot(await response.json(), response.headers.get("ETag"));
       }
+      if (snapshot) confirmSnapshot();
       if (manual) notify(response.status === 304 ? "Snapshot is current" : "Snapshot updated");
     } catch (error) {
       if (manual || !snapshot) notify("Snapshot unavailable · " + error.message, true);
@@ -241,6 +283,10 @@ function startPolling() {
 }
 
 function connect() {
+  if (source) {
+    source.close();
+    source = null;
+  }
   setStream("Syncing");
   startPolling();
   const connection = new EventSource("/api/stream");
@@ -251,6 +297,7 @@ function connect() {
     try {
       const data = JSON.parse(event.data);
       acceptSnapshot(data, event.lastEventId ? 'W/"' + event.lastEventId + '"' : null);
+      confirmSnapshot();
       lastPushTs = data.server_ts_ms;
       lastPushReceipt = Date.now();
       reconnectStep = 0;
@@ -269,6 +316,7 @@ function connect() {
       lastHeartbeatReceipt = Date.now();
       lastHeartbeatTs = data.server_ts_ms;
       serverOffset = lastHeartbeatTs - lastHeartbeatReceipt;
+      if (snapshot) confirmSnapshot();
       reconnectStep = 0;
       clearInterval(pollTimer);
       pollTimer = null;
@@ -356,8 +404,8 @@ function tick() {
   $("clock").textContent = preferences.zone;
   $("clock").title = stamp(serverNow(), true);
   if (activeView === "desk") {
-    text("desk-timestamp", lastSnapshot === null ? "" :
-      "Snapshot " + stamp(lastSnapshot, true) + " · " + duration(age(lastSnapshot), true) + " old");
+    text("desk-timestamp", lastConfirmReceipt === null ? "Waiting for snapshot" :
+      "Snapshot " + stamp(lastSnapshot, true) + ", confirmed " + duration((Date.now() - lastConfirmReceipt) / 1000, true) + " ago");
     renderDeskEvent();
     text("regime-age", snapshot?.regime ? duration(age(snapshot.regime.ts_ms), true) + " old" : "—");
     for (const node of nodes("#quote-freshness [data-delayed]")) {
@@ -763,9 +811,12 @@ function renderManage() {
   text("manage-liq",price(p?.liquidation_price));
   if (p) setChart("manage", p.symbol, p.market_type, bracketLevels(p.entry_price, $("manage-stop").valueAsNumber,
     $("manage-target").valueAsNumber, p.leverage > 1 ? p.liquidation_price : null));
-  $("manage-save").disabled=!p || busy || !Object.keys(protectionChanges()).length;
-  $("manage-breakeven").disabled=!p || busy || !executable || sign*(touch-breakeven)<=0;
-  $("manage-breakeven").title=!executable || sign*(touch-breakeven)<=0 ? "Price must be in profit first." : "";
+  const current=deskState().fresh;
+  $("manage-save").disabled=!p || busy || !current || !Object.keys(protectionChanges()).length;
+  $("manage-breakeven").disabled=!p || busy || !current || !executable || sign*(touch-breakeven)<=0;
+  $("manage-breakeven").title=!current ? "Waiting for a fresh snapshot." :
+    !executable || sign*(touch-breakeven)<=0 ? "Price must be in profit first." : "";
+  $("manage-save").title=current ? "" : "Waiting for a fresh snapshot.";
   selected("[data-close-pct]","closePct",String(manageDraft.pct));
   const queued=p?.close_requested || queuedClose.has(manageDraft.id);
   $("manage-slice").disabled=!p || busy || Boolean(queued);
@@ -2267,6 +2318,7 @@ function renderTicket() {
   const equityQuote = p.market_type === "equity_sim" &&
     (manual ? reference : list(snapshot.equity_tape).find(row => row.symbol === p.symbol));
   const blockers = [
+    [!deskState().fresh, "Waiting for a fresh snapshot. Prices on screen may be out of date."],
     [!current, "This proposal is no longer pending."],
     [!manual && remaining < 5000, "Proposal expires in under 5 seconds."],
     [manual && !reference, "Enter a symbol and fetch a price."],
@@ -4037,9 +4089,11 @@ $("trade-review").addEventListener("close",()=>{ reviewId = null; });
 for (const button of nodes("[data-export]")) button.addEventListener("click",()=>downloadCSV(button.dataset.export));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) revalidate(); });
 window.addEventListener("online", revalidate);
+window.addEventListener("offline", renderFreshness);
+$("stream-retry").addEventListener("click", retryStream);
 $("force-sync").addEventListener("click",()=>refresh(true));
 
 applyPreferences();
 showView(viewNames.includes(location.hash.slice(1)) ? location.hash.slice(1) : "desk",false);
-setInterval(() => { watchStream(); tick(); },1000);
+setInterval(() => { watchStream(); renderFreshness(); tick(); },1000);
 connect();

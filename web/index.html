@@ -7,6 +7,7 @@
   <title>Sentinel Engine · Paper Desk</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css">
+  <script defer src="/freshness.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body data-density="comfortable">
@@ -27,6 +28,7 @@
           <button id="watchdog-alerts" class="status rose status-button" type="button" hidden></button>
           <span id="mode-badge" class="status">—</span>
           <span id="stream-badge" class="status syncing" role="status"><span id="stream-text">Syncing</span></span>
+          <button id="stream-retry" class="status-button reconnecting" type="button" hidden>Retry</button>
         </div>
         <button id="palette-open" class="clock" type="button" title="Command palette (Ctrl+K)" aria-label="Open command palette" aria-haspopup="dialog">⌘K</button>
         <button id="clock" class="clock" type="button" title="Toggle UTC and PKT" aria-label="Toggle display timezone">UTC</button>

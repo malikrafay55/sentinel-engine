@@ -50,4 +50,9 @@ jobs:
         run: .venv/bin/python -m sentinel --check-migrations
 
       - name: Frontend syntax
-        run: node --check web/app.js
+        run: |
+          node --check web/app.js
+          node --check web/freshness.js
+
+      - name: Frontend unit tests
+        run: node --test tests/js/*.test.js
