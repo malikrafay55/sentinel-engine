@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import time
 from contextlib import closing
@@ -687,11 +688,67 @@ class SnapshotHub:
         return response
 
 
+@dataclass(frozen=True)
+class PrivateAccess:
+    """Optional private HTTPS path through a local reverse proxy that authenticates the operator.
+
+    The proxy runs on this host, terminates HTTPS for `origin`, keeps the original Host header and
+    sets `identity_header` to the signed-in account, replacing any value the client sent. Tailscale
+    Serve does this with Tailscale-User-Login. Off unless both settings are present.
+    """
+    origin: str
+    owners: frozenset
+    identity_header: str = "Tailscale-User-Login"
+
+    @property
+    def host(self):
+        return self.origin.split("://", 1)[1]
+
+    @classmethod
+    def from_env(cls, env):
+        origin, owners = env.get("SENTINEL_PRIVATE_ORIGIN", "").strip(), env.get("SENTINEL_PRIVATE_OWNER", "").strip()
+        if not origin and not owners:
+            return None
+        if not origin or not owners:
+            raise ValueError("SENTINEL_PRIVATE_ORIGIN and SENTINEL_PRIVATE_OWNER must be set together")
+        scheme, _, host = origin.partition("://")
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+        if (scheme != "https" or not host or any(c in host for c in "/?#@ ")
+                or name in {"127.0.0.1", "localhost"} or host.endswith(":")):
+            raise ValueError("SENTINEL_PRIVATE_ORIGIN must look like https://desk.example.ts.net")
+        accounts = frozenset(part.strip().lower() for part in owners.split(",") if part.strip())
+        header = env.get("SENTINEL_PRIVATE_IDENTITY_HEADER", "").strip() or cls.identity_header
+        return cls(origin.lower(), accounts, header)
+
+
+PRIVATE_ACCESS = web.AppKey("private_access", object)
+
+
+def private_identity(request):
+    """The authenticated owner for a request that arrived through the private proxy, else None."""
+    access = request.app.get(PRIVATE_ACCESS)
+    if access is None or request.host.lower() != access.host:
+        return None
+    identity = request.headers.get(access.identity_header, "").strip().lower()
+    if not identity:
+        raise web.HTTPUnauthorized(reason="sign in through the private proxy")
+    if identity not in access.owners:
+        raise web.HTTPForbidden(reason="account not allowed")
+    return identity
+
+
 def check_loopback(request, *, require_origin=False, require_action=False):
     peer = request.transport.get_extra_info("peername") if request.transport else None
     origin, host = request.headers.get("Origin"), request.host
-    if (not peer or peer[0] != "127.0.0.1" or host.split(":", 1)[0] not in {"127.0.0.1", "localhost"}
-            or ((require_origin or origin) and origin != f"http://{host}")
+    access = request.app.get(PRIVATE_ACCESS)
+    if access is not None and peer and peer[0] == "127.0.0.1" and private_identity(request):
+        expected = access.origin
+    elif host.split(":", 1)[0] in {"127.0.0.1", "localhost"}:
+        expected = f"http://{host}"
+    else:
+        expected = None
+    if (not peer or peer[0] != "127.0.0.1" or expected is None
+            or ((require_origin or origin) and origin != expected)
             or request.headers.get("Sec-Fetch-Site") == "cross-site"
             or (require_action and request.headers.get("X-Sentinel-Action") != "1")):
         raise web.HTTPForbidden(reason="loopback request and same origin required")
@@ -710,7 +767,7 @@ def lookup_saved_order_quote(db, symbol, market, now, core, max_age):
 
 
 def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_clients=10, paper_config=None,
-               integration_config=None):
+               integration_config=None, private_access=None):
     holidays = (integration_config or {}).get("regime", {}).get("holidays", ())
     hub = SnapshotHub(database, poll_sec, heartbeat_sec, max_clients, paper_config, holidays=holidays)
     root = Path(static_root).resolve()
@@ -1030,7 +1087,14 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
                 action == "approve" and isinstance(result, dict) and "trigger_price" in result) else 200)
         return handle
 
-    app = web.Application(client_max_size=8192)
+    @web.middleware
+    async def private_gate(request, handler):
+        # Every path, static files included, needs the owner when it arrives under the private hostname.
+        private_identity(request)
+        return await handler(request)
+
+    app = web.Application(client_max_size=8192, middlewares=[private_gate] if private_access else [])
+    app[PRIVATE_ACCESS] = private_access
     app.cleanup_ctx.append(background)
     app.on_shutdown.append(shutdown)
     app.router.add_get("/api/snapshot", hub.api_snapshot)
@@ -1073,8 +1137,12 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     return app
 
 
-def run(database, host, port, paper_config=None, integration_config=None):
+def run(database, host, port, paper_config=None, integration_config=None, env=None):
     if host != "127.0.0.1" or port != 8787:
         raise ValueError("Sentinel dashboard must bind to 127.0.0.1:8787")
-    web.run_app(create_app(database, paper_config=paper_config, integration_config=integration_config), host=host, port=port,
+    private = PrivateAccess.from_env(os.environ if env is None else env)
+    if private:
+        LOG.info("private HTTPS access enabled for %s (%d owner account(s))", private.origin, len(private.owners))
+    web.run_app(create_app(database, paper_config=paper_config, integration_config=integration_config,
+                           private_access=private), host=host, port=port,
                 handler_cancellation=True, shutdown_timeout=5)
