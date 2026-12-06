@@ -76,6 +76,10 @@ h3 { font-size:13px; font-weight:550; }
 .desk-queue { grid-column:1/9; grid-row:4/6; }
 .capital { grid-column:9/13; grid-row:4; }
 .desk-scorecard { grid-column:9/13; grid-row:5; align-self:start; }
+.desk-auto { grid-column:1/-1; grid-row:6; }
+.desk-auto .facts { margin-bottom:12px; }
+.link-button { border:0; background:none; padding:0; color:var(--lavender); font:inherit; cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
+.row-auto { display:block; margin-top:2px; }
 .hero-value { font-size:clamp(28px,3.2vw,36px); line-height:1.05; font-weight:400; letter-spacing:-.03em; white-space:nowrap; }
 .hero-value small { color:var(--muted); font-size:.65em; }
 .hero-deltas { font-size:11px; margin-top:11px; color:var(--muted); display:flex; flex-wrap:wrap; align-items:center; column-gap:4px; }
@@ -276,6 +280,7 @@ dialog p { white-space:pre-line; color:var(--muted); }
   .desk-grid .market-pulse { grid-row:5; }
   .desk-grid .overview-context { grid-row:6; }
   .desk-grid .desk-scorecard { grid-row:7; }
+  .desk-grid .desk-auto { grid-row:8; }
   .card { padding:12px; }
   .desk-grid .overview-context { padding:9px; }
   .card-head { margin-bottom:6px; }

@@ -107,6 +107,18 @@
             <div id="working-body" class="position-rows"></div>
           </div>
         </article>
+        <article id="auto-card" class="card desk-auto" hidden>
+          <div class="card-head"><h2>Automatic Trading</h2></div>
+          <dl class="facts">
+            <div><dt>Saved mode</dt><dd id="auto-mode">—</dd></div>
+            <div><dt>Entry blocks right now</dt><dd id="auto-blocks">—</dd></div>
+            <div><dt>Readiness (advisory only)</dt><dd id="auto-readiness">—</dd></div>
+            <div><dt>AUTO trades today</dt><dd id="auto-today" class="mono">—</dd></div>
+            <div><dt>Last AUTO fill</dt><dd id="auto-last">—</dd></div>
+          </dl>
+          <h3 class="subhead">Recent AUTO decisions</h3>
+          <div class="table-scroll"><table aria-label="Recent AUTO decisions"><thead><tr><th>Time</th><th>Idea</th><th class="num">Score</th><th>Result</th><th>Why</th></tr></thead><tbody id="auto-body"></tbody></table></div>
+        </article>
         <article class="card desk-scorecard">
           <div class="card-head"><h2>Track Record</h2></div>
           <div id="performance-tiles" class="scorecard-rows"></div>
