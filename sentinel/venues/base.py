@@ -29,11 +29,17 @@ def assert_demo_url(url, *, _allow_test_loopback=False):
 
 
 class VenueError(Exception):
-    """A venue refusal or transport failure. Its text never carries keys, signatures or full URLs."""
+    """A venue refusal or transport failure. Its text never carries keys, signatures or full URLs.
 
-    def __init__(self, message, *, code=None, status=None):
+    `ambiguous` marks failures where the venue may still have accepted the request: a timeout or dropped
+    connection, a 5xx, or a venue "status unknown" code. The mirror resolves those by client order id
+    before it sends anything else for the position, so a retry can never duplicate an order.
+    """
+
+    def __init__(self, message, *, code=None, status=None, ambiguous=None):
         super().__init__(message)
         self.code, self.status = code, status
+        self.ambiguous = (status is not None and status >= 500) if ambiguous is None else ambiguous
 
 
 def safe_text(value, limit=300):

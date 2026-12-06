@@ -551,3 +551,4 @@ body[data-freshness="stale"] :is(#hero-equity,#hero-pnl,#hero-day,#risk-gauge,#q
   #open-body,#working-body,#equity-body,#mover-body,#bbo-body,#funding-body,#ticket-live,#ticket-ladder,#manage-price,#manage-pnl) {
   opacity:.45; transition:opacity .2s;
 }
+.sync-attention p { margin:4px 0 0; font-size:12px; }

@@ -1007,6 +1007,12 @@ function renderFidelity() {
       [row.run ? number(row.run.orphaned_orders_cancelled, 0) : "—", "num"], row.run?.summary ?? ""];
   }, 6, "");
   $("reconcile-run").disabled = view.mode !== "SHADOW_MIRROR";
+  const attention = list(view.attention);
+  $("sync-attention").hidden = !attention.length;
+  $("sync-attention").replaceChildren(...attention.map(row => el("p", "rose-text",
+    row.symbol + " " + ({STOP:"stop", TAKE_PROFIT:"target", ENTRY:"entry", CLOSE:"close", PARTIAL_CLOSE:"partial close"}[row.role] ?? lower(row.role))
+    + " on " + row.venue.replace("_", " ") + ": " + (row.status === "SUBMITTED" ? "outcome unknown, checking by client id"
+      : lower(row.status) + (row.error_text ? " (" + row.error_text + ")" : "")) + ", " + stamp(row.updated_ts_ms))));
 }
 
 async function runReconcile() {

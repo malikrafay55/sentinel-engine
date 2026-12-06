@@ -12,11 +12,16 @@ import math
 from ..desk import audit, settings
 from ..exchange_rules import exchange_filter, quantize_price, quantize_qty_down
 from ..paper import records, transaction
-from .base import VenueError, safe_text
+from .base import VenueError, VenueOrderResult, safe_text
 
 LOG = logging.getLogger(__name__)
 STOP_REPLACE_MS = 5_000
 LIVE = ("SUBMITTED", "WORKING", "FILLED", "PARTIALLY_FILLED")
+RANK = {"SUBMITTED": 0, "WORKING": 1, "PARTIALLY_FILLED": 2, "FILLED": 3}
+STICKY = ("FILLED", "CANCELLED", "REJECTED")
+MAX_ATTEMPTS = 3  # protective orders and closes, per role, before it is left to reconciliation
+RETRY_MS = 30_000
+UNKNOWN_PREFIX = "Outcome unknown, checking by client id: "
 
 
 def venue_for(position):
@@ -68,17 +73,74 @@ class VenueMirror:
                       client_order_id=row["client_order_id"], error=safe_text(error, 300))
                 return row
             drift = drift_bps(sign, row["sim_fill_price"], result.avg_fill_price)
+            wanted, current = status or result.status, row["status"]
+            late_fill = current == "CANCELLED" and wanted == "FILLED" and (result.filled_qty or 0) > 0
+            if (current in STICKY and not late_fill) or RANK.get(wanted, 9) < RANK.get(current, -1):
+                wanted = current  # A late or repeated update never moves an order backwards.
+            filled = max(row["filled_qty"], result.filled_qty or 0)
+            error_text = None if row["error_text"] and row["error_text"].startswith(UNKNOWN_PREFIX) else row["error_text"]
             self.db.execute("""
                 UPDATE venue_orders SET status=?,exchange_order_id=COALESCE(?,exchange_order_id),filled_qty=?,
                     venue_fill_price=COALESCE(?,venue_fill_price),sim_vs_venue_slippage_bps=COALESCE(?,sim_vs_venue_slippage_bps),
-                    latency_ms=COALESCE(?,latency_ms),updated_ts_ms=? WHERE id=?
-            """, (status or result.status, result.exchange_order_id, result.filled_qty, result.avg_fill_price, drift,
-                  result.latency_ms, max(now, row["created_ts_ms"]), ident))
+                    latency_ms=COALESCE(?,latency_ms),error_text=?,updated_ts_ms=? WHERE id=?
+            """, (wanted, result.exchange_order_id, filled, result.avg_fill_price, drift,
+                  result.latency_ms, error_text, max(now, row["created_ts_ms"], row["updated_ts_ms"]), ident))
             if row["role"] == "ENTRY" and result.avg_fill_price and self.db.execute(
                     "SELECT 1 FROM pragma_table_info('trade_telemetry') WHERE name='venue_fill_price'").fetchone():
                 self.db.execute("UPDATE trade_telemetry SET venue_fill_price=?,sim_vs_venue_drift_bps=? WHERE position_id=?",
                                 (result.avg_fill_price, drift, row["position_id"]))
             return row
+
+    def hold(self, ident, now, error):
+        """The venue may have the order: keep it SUBMITTED, say so, and resolve it by client id next tick."""
+        with transaction(self.db):
+            row = dict(records(self.db, "SELECT * FROM venue_orders WHERE id=?", (ident,))[0])
+            self.db.execute("UPDATE venue_orders SET error_text=?,updated_ts_ms=? WHERE id=?",
+                            (safe_text(UNKNOWN_PREFIX + str(error), 500), max(now, row["created_ts_ms"]), ident))
+            audit(self.db, now, "SYSTEM", "VENUE_MIRROR_UNCERTAIN", "position", row["position_id"],
+                  f"{row['venue']} {row['role'].lower()} outcome unknown", venue=row["venue"], role=row["role"],
+                  client_order_id=row["client_order_id"], error=safe_text(error, 300))
+
+    def failed(self, ident, now, error):
+        if getattr(error, "ambiguous", False):
+            self.hold(ident, now, error)
+        else:
+            self.settle(ident, now, error=str(error))
+
+    @staticmethod
+    def unresolved(orders):
+        return [o for o in orders if o["status"] == "SUBMITTED" and not o["exchange_order_id"]]
+
+    async def resolve(self, position, venue, adapter, orders, now, sign):
+        """Settle orders whose outcome is unknown (a timeout, or a restart before the reply was stored).
+
+        Returns True while any stays unknown; the caller then sends nothing else for this position.
+        """
+        waiting = False
+        for row in self.unresolved(orders):
+            finder = getattr(adapter, "find_order", None)
+            if finder is None:
+                waiting = True
+                continue
+            conditional = venue == "binance_demo" and row["role"] in ("STOP", "TAKE_PROFIT")
+            try:
+                found = await finder(position["symbol"], row["client_order_id"], conditional=conditional)
+            except VenueError as error:
+                LOG.info("venue lookup for %s still unknown: %s", row["client_order_id"], safe_text(error))
+                waiting = True
+                continue
+            if found is None:
+                self.settle(row["id"], now, error="Not received by the venue", status="FAILED")
+                continue
+            side = -sign if row["role"] in ("PARTIAL_CLOSE", "CLOSE") else sign
+            self.settle(row["id"], now, found, sign=side)
+            with transaction(self.db):
+                audit(self.db, now, "SYSTEM", "VENUE_MIRROR_RESOLVED", "position", position["id"],
+                      f"{venue} {row['role'].lower()} found as {found.status.lower()}", venue=venue, role=row["role"],
+                      client_order_id=row["client_order_id"], status=found.status, filled_qty=found.filled_qty)
+            if row["role"] == "ENTRY" and venue == "alpaca_paper":
+                self.record_legs(position, venue, found, now, found.filled_qty or row["requested_qty"], sign)
+        return waiting
 
     async def sync(self, now):
         mode, since = mirror_mode(self.db)
@@ -103,8 +165,12 @@ class VenueMirror:
 
     async def sync_position(self, position, venue, adapter, now):
         orders = self.rows(position["id"])
-        entry = next((o for o in reversed(orders) if o["role"] == "ENTRY"), None)
         sign = 1 if position["direction"] == "LONG" else -1
+        if self.unresolved(orders):
+            if await self.resolve(position, venue, adapter, orders, now, sign):
+                return 0
+            orders = self.rows(position["id"])
+        entry = next((o for o in reversed(orders) if o["role"] == "ENTRY"), None)
         if entry is None:
             if position["status"] == "OPEN":
                 await self.mirror_entry(position, venue, adapter, now)
@@ -123,8 +189,9 @@ class VenueMirror:
         working = {role: next((o for o in reversed(orders) if o["role"] == role and o["status"] == "WORKING"), None)
                    for role in ("STOP", "TAKE_PROFIT")}
         if position["status"] != "OPEN":
-            if open_qty > 0 and not any(o["role"] == "CLOSE" and o["status"] in LIVE for o in orders):
-                await self.mirror_close(position, venue, adapter, now, open_qty, working, sign)
+            closes = [o for o in orders if o["role"] == "CLOSE"]
+            if open_qty > 0 and not any(o["status"] in LIVE for o in closes) and self.may_retry(closes, now):
+                await self.mirror_close(position, venue, adapter, now, open_qty, working, sign, attempt=len(closes))
                 return 1
             return 0
         target = self.venue_qty(position, venue, position["qty"])
@@ -132,6 +199,8 @@ class VenueMirror:
             await self.mirror_partial(position, venue, adapter, now, open_qty - target, target, working, orders, sign)
             return 1
         changed = 0
+        if venue == "binance_demo" and open_qty > 0:
+            changed += await self.ensure_protection(position, venue, adapter, now, open_qty, orders, sign)
         for role, column in (("STOP", "stop_loss"), ("TAKE_PROFIT", "take_profit")):
             current = working[role]
             wanted = self.protective_price(position, venue, role, position[column])
@@ -188,7 +257,7 @@ class VenueMirror:
                 result = await adapter.place_bracket_order(position["symbol"], side, qty, stop, target,
                                                            f"snt-{position['id']}-entry")
         except VenueError as error:
-            self.settle(ident, now, error=str(error))
+            self.failed(ident, now, error)
             return
         self.settle(ident, now, result, sign=sign)
         with transaction(self.db):
@@ -196,51 +265,92 @@ class VenueMirror:
                   f"Mirrored to {venue}", venue=venue, status=result.status, filled_qty=result.filled_qty,
                   venue_fill_price=result.avg_fill_price, latency_ms=result.latency_ms)
         if venue == "alpaca_paper":
-            for role, price in (("STOP", stop), ("TAKE_PROFIT", target)):
-                leg = result.legs.get(role)
-                row = self.insert(now, position, venue, role, close_side, "STOP" if role == "STOP" else "LIMIT",
-                                  f"snt-{position['id']}-{'sl' if role == 'STOP' else 'tp'}-0", qty, trigger=price)
-                if leg:
-                    self.settle(row, now, type(result)(leg, "WORKING"), status="WORKING")
-                else:
-                    self.settle(row, now, error="Bracket leg not returned by Alpaca")
+            self.record_legs(position, venue, result, now, qty, sign)
             return
-        if result.status not in ("FILLED", "PARTIALLY_FILLED"):
-            return
-        prefix = f"snt-{position['id']}"
-        for role, price, order_type, suffix in (("STOP", stop, "STOP_MARKET", "sl"),
-                                                ("TAKE_PROFIT", target, "TAKE_PROFIT_MARKET", "tp")):
-            if price is None:
+        if result.status in ("FILLED", "PARTIALLY_FILLED"):
+            await self.ensure_protection(position, venue, adapter, now, result.filled_qty, self.rows(position["id"]), sign)
+
+    def record_legs(self, position, venue, result, now, qty, sign):
+        """Alpaca bracket legs become STOP / TAKE_PROFIT rows; a missing leg is a durable failure."""
+        close_side = "SELL" if sign == 1 else "BUY"
+        existing = {o["role"] for o in self.rows(position["id"]) if o["role"] in ("STOP", "TAKE_PROFIT")}
+        for role, column in (("STOP", "stop_loss"), ("TAKE_PROFIT", "take_profit")):
+            if role in existing:
                 continue
-            row = self.insert(now, position, venue, role, close_side, order_type, f"{prefix}-{suffix}-0",
-                              result.filled_qty, trigger=price)
+            price = self.protective_price(position, venue, role, position[column])
+            leg = result.legs.get(role)
+            row = self.insert(now, position, venue, role, close_side, "STOP" if role == "STOP" else "LIMIT",
+                              f"snt-{position['id']}-{'sl' if role == 'STOP' else 'tp'}-0", max(qty, 1e-12), trigger=price)
+            if leg:
+                self.settle(row, now, VenueOrderResult(leg, "WORKING"), status="WORKING")
+            else:
+                self.settle(row, now, error="Bracket leg not returned by Alpaca")
+
+    @staticmethod
+    def may_retry(rows, now):
+        failures = [o for o in rows if o["status"] in ("FAILED", "REJECTED")]
+        return len(failures) < MAX_ATTEMPTS and (not failures or now - failures[-1]["updated_ts_ms"] >= RETRY_MS)
+
+    async def ensure_protection(self, position, venue, adapter, now, qty, orders, sign):
+        """Keep a server-side stop and target on the demo venue, retrying a failed placement a few times."""
+        close_side = "SELL" if sign == 1 else "BUY"
+        placed_count = 0
+        for role, column, order_type, suffix in (("STOP", "stop_loss", "STOP_MARKET", "sl"),
+                                                 ("TAKE_PROFIT", "take_profit", "TAKE_PROFIT_MARKET", "tp")):
+            price = self.protective_price(position, venue, role, position[column])
+            rows = [o for o in orders if o["role"] == role]
+            if price is None or any(o["status"] in ("SUBMITTED", "WORKING") for o in rows):
+                continue
+            if any(o["status"] == "FILLED" for o in rows):
+                continue  # It already triggered; the close follows from the local book.
+            if not self.may_retry(rows, now):
+                if role == "STOP" and len([o for o in rows if o["status"] in ("FAILED", "REJECTED")]) >= MAX_ATTEMPTS:
+                    from ..reconcile import open_incident  # reconcile imports this module
+                    with transaction(self.db):
+                        open_incident(self.db, now, "NAKED_POSITION", "CRITICAL",
+                                      f"Stop could not be placed on {venue} for {position['symbol']} after {MAX_ATTEMPTS} attempts",
+                                      {"venue": venue, "symbols": [position["symbol"]], "position_id": position["id"]})
+                continue
+            cid = f"snt-{position['id']}-{suffix}-{len(rows)}"
+            row = self.insert(now, position, venue, role, close_side, order_type, cid, max(qty, 1e-12), trigger=price)
             try:
-                placed = await adapter.place_conditional(position["symbol"], close_side, order_type, price, f"{prefix}-{suffix}-0")
+                result = await adapter.place_conditional(position["symbol"], close_side, order_type, price, cid)
             except VenueError as error:
-                self.settle(row, now, error=str(error))
+                self.failed(row, now, error)
                 continue
-            self.settle(row, now, placed, status="WORKING")
+            self.settle(row, now, result, status="WORKING")
+            placed_count += 1
+        return placed_count
 
     async def replace_protective(self, position, venue, adapter, now, role, current, wanted, qty, orders, sign):
         close_side = "SELL" if sign == 1 else "BUY"
         count = sum(1 for o in orders if o["role"] == role)
         suffix = "sl" if role == "STOP" else "tp"
         cid = f"snt-{position['id']}-{suffix}-{count}"
+        if venue == "binance_demo":
+            try:
+                await adapter.cancel_open_orders(position["symbol"], [current["exchange_order_id"]])
+            except VenueError as error:
+                LOG.warning("venue %s cancel before replace failed: %s", role, safe_text(error))
+                return  # The old order stays working; try again on a later tick.
+            with transaction(self.db):
+                self.db.execute("UPDATE venue_orders SET status='CANCELLED',updated_ts_ms=MAX(?,updated_ts_ms) WHERE id=?",
+                                (now, current["id"]))
         row = self.insert(now, position, venue, role, close_side, current["order_type"], cid, max(qty, 1e-12), trigger=wanted)
         try:
             if venue == "binance_demo":
-                await adapter.cancel_open_orders(position["symbol"], [current["exchange_order_id"]])
                 placed = await adapter.place_conditional(position["symbol"], close_side, current["order_type"], wanted, cid)
             else:
                 placed = await adapter.replace_stop_or_target(
                     current["exchange_order_id"], stop_price=wanted if role == "STOP" else None,
                     limit_price=wanted if role == "TAKE_PROFIT" else None)
         except VenueError as error:
-            self.settle(row, now, error=str(error))
+            self.failed(row, now, error)  # On Binance the old order is gone; ensure_protection places a new one.
             return
-        with transaction(self.db):
-            self.db.execute("UPDATE venue_orders SET status='CANCELLED',updated_ts_ms=? WHERE id=?",
-                            (max(now, current["created_ts_ms"]), current["id"]))
+        if venue != "binance_demo":
+            with transaction(self.db):
+                self.db.execute("UPDATE venue_orders SET status='CANCELLED',updated_ts_ms=MAX(?,updated_ts_ms) WHERE id=?",
+                                (now, current["id"]))
         self.settle(row, now, placed, status="WORKING")
         with transaction(self.db):
             audit(self.db, now, "SYSTEM", "VENUE_MIRROR_" + role, "position", position["id"],
@@ -261,7 +371,7 @@ class VenueMirror:
                         await adapter.replace_stop_or_target(leg["exchange_order_id"], qty=remaining)
                 result = await adapter.close_position(position["symbol"], reduce_qty)
         except VenueError as error:
-            self.settle(row, now, error=str(error))
+            self.failed(row, now, error)
             return
         self.settle(row, now, result, sign=-sign,
                     status="FILLED" if venue == "alpaca_paper" and result.status in ("SUBMITTED", "WORKING") else None)
@@ -269,21 +379,20 @@ class VenueMirror:
             with transaction(self.db):  # Alpaca fills a market close asynchronously; count it as requested.
                 self.db.execute("UPDATE venue_orders SET filled_qty=? WHERE id=?", (reduce_qty, row))
 
-    async def mirror_close(self, position, venue, adapter, now, qty, working, sign):
+    async def mirror_close(self, position, venue, adapter, now, qty, working, sign, attempt=0):
         close_side = "SELL" if sign == 1 else "BUY"
         ids = [leg["exchange_order_id"] for leg in working.values() if leg and leg["exchange_order_id"]]
-        row = self.insert(now, position, venue, "CLOSE", close_side, "MARKET", f"snt-{position['id']}-close", qty,
-                          sim=position["exit_price"])
+        cid = f"snt-{position['id']}-close" + (f"-{attempt}" if attempt else "")
+        row = self.insert(now, position, venue, "CLOSE", close_side, "MARKET", cid, qty, sim=position["exit_price"])
         try:
             if ids:
                 await adapter.cancel_open_orders(position["symbol"], ids)
             if venue == "binance_demo":
-                result = await adapter.place_market_order(position["symbol"], "perp", close_side, qty,
-                                                          f"snt-{position['id']}-close", reduce_only=True)
+                result = await adapter.place_market_order(position["symbol"], "perp", close_side, qty, cid, reduce_only=True)
             else:
                 result = await adapter.close_position(position["symbol"])
         except VenueError as error:
-            self.settle(row, now, error=str(error))
+            self.failed(row, now, error)
             return
         with transaction(self.db):
             self.db.execute("UPDATE venue_orders SET status='CANCELLED',updated_ts_ms=MAX(?,created_ts_ms) "

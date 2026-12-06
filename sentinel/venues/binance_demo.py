@@ -19,6 +19,8 @@ FAPI = "https://demo-fapi.binance.com"
 SPOT = "https://demo-api.binance.com"
 RECV_WINDOW = 5000
 DUPLICATE_CODES = {-4116, -2010, -2022}
+UNKNOWN_CODES = {-1006, -1007}  # Unexpected response / timeout waiting for the backend: execution status unknown.
+NOT_FOUND_CODES = {-2013}
 
 
 def fmt(value):
@@ -63,10 +65,11 @@ class BinanceDemo:
                     code = body.get("code") if isinstance(body, dict) else None
                     message = body.get("msg") if isinstance(body, dict) else None
                     raise VenueError(safe_text(f"Binance Demo {response.status} {code}: {message or 'request refused'}"),
-                                     code=code, status=response.status)
+                                     code=code, status=response.status,
+                                     ambiguous=response.status >= 500 or code in UNKNOWN_CODES)
                 return body, latency
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
-            raise VenueError(safe_text(f"Binance Demo unreachable: {type(error).__name__}")) from None
+            raise VenueError(safe_text(f"Binance Demo unreachable: {type(error).__name__}"), ambiguous=True) from None
 
     async def test_connection(self):
         body, _ = await self._signed("GET", self.fapi, "/fapi/v2/balance")
@@ -116,6 +119,27 @@ class BinanceDemo:
             # Idempotent retry: the order already exists under this client id.
             body, latency = await self._signed("GET", base, query_path,
                                                {"symbol": symbol, "origClientOrderId": client_order_id})
+        return self._result(body, latency)
+
+    async def find_order(self, symbol, client_order_id, *, conditional=False):
+        """Look an order up by our client id. None when the venue never received it."""
+        try:
+            if conditional:
+                body, latency = await self._signed("GET", self.fapi, "/fapi/v1/algoOrder", {"clientAlgoId": client_order_id})
+            else:
+                body, latency = await self._signed("GET", self.fapi, "/fapi/v1/order",
+                                                   {"symbol": symbol, "origClientOrderId": client_order_id})
+        except VenueError as error:
+            if error.code in NOT_FOUND_CODES:
+                return None
+            raise
+        if conditional:
+            ident = body.get("algoId")
+            status = {"NEW": "WORKING", "TRIGGERING": "WORKING", "TRIGGERED": "FILLED", "FINISHED": "FILLED",
+                      "CANCELED": "CANCELLED", "EXPIRED": "CANCELLED", "REJECTED": "REJECTED"}.get(
+                str(body.get("algoStatus", "")).upper(), "SUBMITTED")
+            return VenueOrderResult(None if ident is None else str(ident), status, latency_ms=latency,
+                                    raw_status=body.get("algoStatus"))
         return self._result(body, latency)
 
     async def place_conditional(self, symbol, close_side, order_type, trigger, client_id):

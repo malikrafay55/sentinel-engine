@@ -27,6 +27,14 @@ def local_mirrored(db, venue):
     """, (venue,))}
 
 
+def pending_entries(db, venue):
+    """Symbols whose venue entry outcome is still being resolved by client id; not drift yet."""
+    return {row[0] for row in db.execute("""
+        SELECT p.symbol FROM paper_positions p JOIN venue_orders v ON v.position_id=p.id
+        WHERE v.venue=? AND v.role='ENTRY' AND v.status='SUBMITTED' AND v.exchange_order_id IS NULL
+    """, (venue,))}
+
+
 def open_incident(db, now, key, severity, summary, details):
     current = db.execute("SELECT id,severity FROM watchdog_incidents WHERE check_key=? AND status='OPEN'", (key,)).fetchone()
     if current is None:
@@ -59,10 +67,13 @@ async def reconcile_venue(db, venue, adapter, now, notify=None):
     except VenueError as error:
         return record_run(db, venue, now, "ERROR", 0, 0, {}, f"Could not read {venue}: {safe_text(error)}", notify)
     local = local_mirrored(db, venue)
+    pending = pending_entries(db, venue)
     remote = {p["symbol"]: p for p in positions}
     stops = {o["symbol"] for o in orders if o["kind"] == "STOP"}
     naked, ghosts, missing, repaired, orphans = [], [], [], [], []
     for symbol, position in remote.items():
+        if symbol in pending:
+            continue  # The mirror resolves this entry by client id before anything else is sent.
         if symbol not in local:
             ghosts.append({"symbol": symbol, "qty": position["qty"]})
         elif symbol not in stops:
@@ -93,7 +104,7 @@ async def reconcile_venue(db, venue, adapter, now, notify=None):
             except VenueError as error:
                 LOG.warning("orphan cancel failed for %s: %s", order["symbol"], safe_text(error))
     unrepaired = [s for s in naked if s not in {r["symbol"] for r in repaired}]
-    details = {"naked": naked, "repaired": repaired, "unrepaired_naked": unrepaired, "ghosts": ghosts,
+    details = {"pending": sorted(pending & set(remote)), "naked": naked, "repaired": repaired, "unrepaired_naked": unrepaired, "ghosts": ghosts,
                "missing": missing, "orphans_cancelled": [{"symbol": o["symbol"], "id": o["id"]} for o in orphans]}
     if ghosts or unrepaired or missing:
         status = "DRIFT_DETECTED"
@@ -192,4 +203,19 @@ def reconciliation_view(db):
     recent = [{k: row[k] for k in row.keys() if k != "details_json"}
               for row in records(db, "SELECT * FROM reconciliation_runs ORDER BY ts_ms DESC,id DESC LIMIT 10")]
     mode, _ = mirror_mode(db)
-    return {"mode": mode, "last_run_by_venue": last, "recent_runs": recent, "venue_fidelity": venue_fidelity(db)}
+    return {"mode": mode, "last_run_by_venue": last, "recent_runs": recent, "venue_fidelity": venue_fidelity(db),
+            "attention": attention_orders(db)}
+
+
+def attention_orders(db, limit=10):
+    """Venue orders on open positions that need a look: unknown outcomes and failed or refused protection."""
+    return [dict(row) for row in records(db, """
+        SELECT v.id,v.position_id,v.venue,v.symbol,v.role,v.status,v.error_text,v.updated_ts_ms FROM venue_orders v
+        JOIN paper_positions p ON p.id=v.position_id
+        WHERE p.status='OPEN' AND (
+            (v.status='SUBMITTED' AND v.exchange_order_id IS NULL)
+            OR (v.status IN ('FAILED','REJECTED') AND v.role IN ('STOP','TAKE_PROFIT') AND NOT EXISTS (
+                SELECT 1 FROM venue_orders w WHERE w.position_id=v.position_id AND w.role=v.role AND w.id>v.id
+                  AND w.status IN ('WORKING','FILLED'))))
+        ORDER BY v.updated_ts_ms DESC,v.id DESC LIMIT ?
+    """, (limit,))]
