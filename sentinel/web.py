@@ -13,7 +13,8 @@ import aiohttp
 from aiohttp import ClientSession, ClientTimeout, web
 
 from . import charts
-from .calendar import calendar_status
+from .auto_explain import auto_activity, explain_event
+from .calendar import calendar_status, guarded_event
 from .desk import (Conflict, alert_rows, audit, cancel_alert, create_alert, flatten_all, soft_pause, start_new_season, OrderQuote, control, equity_is_fresh, equity_order_quote, equity_sample,
                    instrument, manual_instrument, persisted_crypto_quote, settings, submit_manual)
 from .integrations import (active_symbols, audit_management, credentials_for, edit_integration, get_row, legacy_env,
@@ -32,7 +33,7 @@ from .paper import (MAINTENANCE_MARGIN_RATE, PAPER_LIMIT_DEFAULTS, active_season
                     order_reserved,
                     period_loss_pct,
                     records, transaction)
-from .signal_rules import indicator_change, indicator_views, recorded_breakdown
+from .signal_rules import indicator_change, indicator_views, indicators, recorded_breakdown
 from .status import snapshot as paper_snapshot, trade_stats
 
 LOG = logging.getLogger(__name__)
@@ -459,9 +460,22 @@ def dashboard_snapshot(db, now, paper_config=None, secret_file=None, *, holidays
                 ORDER BY id DESC LIMIT 1
             """, (proposal["id"],)).fetchone()
             proposal["indicator_breakdown"] = recorded_breakdown(json.loads(detail[0]), proposal["composite_score"]) if detail else []
+    if journal and "execution_mode" in dashboard["settings"]:
+        event, block_auto = None, False
+        if "integrations" in dashboard:
+            rule = indicators(db)["macro_event_guard"]
+            event, block_auto = guarded_event(now, rule, holidays), rule["params"]["block_auto"]
+        activity, decisions = auto_activity(
+            db, now, dashboard["settings"], dashboard["proposals"], halted=account.get("halted_ts_ms") is not None,
+            soft_pause=account.get("soft_pause_reason"), event=event, block_auto=block_auto)
+        dashboard["auto_activity"] = activity
+        for proposal in dashboard["proposals"]:
+            proposal["auto_decision"] = decisions.get(proposal["id"])
     dashboard["audit_log"] = rows(db, "SELECT * FROM audit_log WHERE event_type <> 'TECHNICAL_SCAN' ORDER BY id DESC LIMIT 100")
     for event in dashboard["audit_log"]:
         event["details"] = json.loads(event.pop("details_json"))
+        if event["entity_type"] == "proposal":
+            event["explain"] = explain_event(event)
     return dashboard
 
 

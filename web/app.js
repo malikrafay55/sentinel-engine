@@ -448,9 +448,72 @@ function tick() {
 const inFlightClose = new Set();
 const queuedClose = new Set();
 
+const autoOutcome = {FILLED:"Filled", QUEUED:"Queued", WAITED:"Waited", FAILED:"Failed", UNKNOWN:"Unknown"};
+const autoOutcomeTone = {FILLED:"green-text", FAILED:"rose-text", WAITED:"amber-text"};
+
+function jumpToProposal(id) {
+  const row = list(snapshot?.proposals).find(p => p.id === id);
+  proposalView = row?.status === "PENDING" ? "PENDING" : "HISTORY";
+  selected("[data-proposal-view]","proposalView",proposalView);
+  $("proposal-search").value = "#" + id;
+  showView("proposals");
+}
+
+function jumpToPosition(id) {
+  if (list(snapshot?.open_positions).some(p => p.id === id)) return openManage(id);
+  showView("journal");
+  $("closed-body").closest("article")?.scrollIntoView({block:"start"});
+}
+
+function autoLinks(row) {
+  const box = el("span");
+  box.append(action("Proposal #" + row.proposal_id, () => jumpToProposal(row.proposal_id), "link-button"));
+  if (row.position_id) box.append(document.createTextNode(", "),
+    action("Position #" + row.position_id, () => jumpToPosition(row.position_id), "link-button"));
+  return box;
+}
+
+let autoSignature = "";
+function renderAutoActivity() {
+  const activity = snapshot.auto_activity;
+  $("auto-card").hidden = !activity;
+  if (!activity) return;
+  const signature = JSON.stringify([activity, snapshot.auto_readiness, preferences.zone]);
+  if (signature === autoSignature) return;
+  autoSignature = signature;
+  text("auto-mode", {MANUAL:"Manual review", AUTO:"Auto", PAUSED:"Paused"}[activity.mode] ?? "—");
+  text("auto-blocks", activity.entry_blocks.length ? activity.entry_blocks.map(b => b.text).join(" ") : "None");
+  $("auto-blocks").className = activity.entry_blocks.length ? "amber-text" : "";
+  text("auto-readiness", snapshot.auto_readiness ? readinessText(snapshot.auto_readiness, "") : "Not recorded");
+  text("auto-today", Number.isFinite(activity.daily_cap)
+    ? number(activity.used_today,0) + " of " + number(activity.daily_cap,0) + " used" : number(activity.used_today,0));
+  const last = activity.last_fill;
+  if (last) {
+    const line = el("span");
+    line.append(document.createTextNode(last.symbol + " " + (last.direction === "LONG" ? "Long" : "Short") + ", "
+      + stamp(last.ts_ms) + ", "), autoLinks(last));
+    $("auto-last").replaceChildren(line);
+  } else text("auto-last", "None yet");
+  table("auto-body", activity.recent, row => [
+    [stamp(row.ts_ms ?? row.created_ts_ms),"mono"],
+    autoIdea(row),
+    [number(row.score,0),"num mono"],
+    [autoOutcome[row.outcome] ?? row.outcome, autoOutcomeTone[row.outcome] ?? ""],
+    row.text,
+  ], 5, activity.mode === "AUTO" ? "No ideas evaluated under AUTO yet" : "No ideas were evaluated under AUTO recently");
+}
+
+function autoIdea(row) {
+  const box = el("span");
+  box.append(el("strong","",row.symbol), document.createTextNode(" " + (row.direction === "LONG" ? "Long" : "Short") + " "),
+    autoLinks(row));
+  return box;
+}
+
 function renderDesk() {
   renderSeasons();
   renderGraduation();
+  renderAutoActivity();
   const account = snapshot.account || {};
   const score = account.scorecard || {};
   const equity = usd(account.equity_usd);
@@ -1503,6 +1566,7 @@ function matchesProposal(p) {
     mover: p.trigger_type === "MOVER", crypto: p.asset_class === "crypto",
     equity: p.asset_class === "equity" || p.market_type === "equity_sim",
   };
+  if (/^#\d+$/.test(term)) return filters[proposalFilter] && p.id === Number(term.slice(1));
   return filters[proposalFilter] && lower(p.symbol + " " + (p.headline ?? "")).includes(term);
 }
 
@@ -1589,7 +1653,8 @@ function buildProposal(p, preview) {
   const gap = el("span","row-gap");
   const secBadge = badge("", "sec-item");
   const riskBadge = badge("Event Risk", "event-risk");
-  context.append(story,gap,secBadge,riskBadge);
+  const autoLine = el("small","meta row-auto");
+  context.append(story,gap,secBadge,riskBadge,autoLine);
   const conviction = el("span","conviction");
   const dots = Array.from({length:5},()=>el("i"));
   dots.forEach(dot => dot.setAttribute("aria-hidden","true"));
@@ -1652,6 +1717,13 @@ function buildProposal(p, preview) {
     prices.textContent = price(current.ref_price) + " → " + price(current.stop_loss) + " / " + price(current.take_profit);
     bracket.title = "Entry reference " + price(current.ref_price) + " · Stop loss " + price(current.stop_loss) +
       " · Take profit " + price(current.take_profit);
+    const decided = current.auto_decision;
+    autoLine.hidden = !decided;
+    if (decided) {
+      autoLine.textContent = "AUTO " + lower(autoOutcome[decided.outcome] ?? decided.outcome) + ": " + decided.text
+        + (decided.position_id ? ", position #" + decided.position_id : "");
+      autoLine.className = "meta row-auto " + (autoOutcomeTone[decided.outcome] ?? "");
+    }
     const rr = bracketMath(current).ratio;
     ratio.textContent = Number.isFinite(rr) ? number(rr,1) + "R" : "—";
     if (current.status === "PENDING") when.dataset.expires = current.expires_ts_ms;
@@ -2774,11 +2846,11 @@ function renderReadiness() {
     3,"Not available until the database is upgraded");
 }
 
-function readinessText(r) {
+function readinessText(r, label = "Readiness (advisory, never blocks trading): ") {
   const checks = list(r?.checks);
   if (!checks.length) return "";
-  if (r.ready) return "Readiness: all "+checks.length+" checks passed.";
-  return "Readiness: "+checks.filter(c=>c.passed).length+" of "+checks.length+" checks passed. Not yet: "
+  if (r.ready) return label+"all "+checks.length+" checks passed.";
+  return label+checks.filter(c=>c.passed).length+" of "+checks.length+" checks passed. Not yet: "
     + checks.filter(c=>!c.passed).map(c=>c.label.toLowerCase()).join(", ")+".";
 }
 
@@ -3108,6 +3180,7 @@ function renderAudit() {
       el("time","mono",stamp(row.ts_ms)));
     if (row.entity_id != null) head.append(el("span","meta mono",row.entity_type+" #"+row.entity_id));
     card.append(head,el("p","",row.summary));
+    if (row.explain && row.explain !== row.summary) card.append(el("p","meta","Why: " + row.explain));
     return card;
   }));
 }

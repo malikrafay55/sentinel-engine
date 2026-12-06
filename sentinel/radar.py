@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .bars import load_bars
+from .auto_explain import auto_gates, requeue_code
 from .calendar import guarded_event
 from .desk import (apply_soft_breakers, approval_sizing, audit, auto_count, equity_sample, persisted_crypto_quote,
                    settings)
@@ -228,11 +229,13 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
                 reason += f". Auto-skipped by learned bucket guard ({guard['bucket_key']})"
             else:
                 guard = None
-        approval = (config["execution_mode"] == "AUTO" and score >= config["auto_min_score"]
-                    and not (guard and guard["action"] == "SUPPRESSED")
-                    and not (event and event_rule["params"]["block_auto"])
-                    and (not gap_warning or config["auto_allow_gap_chase"])
-                    and auto_count(db, now) < config["auto_max_daily_trades"])
+        gates = None
+        if config["execution_mode"] == "AUTO":
+            gates = auto_gates(score=score, minimum=config["auto_min_score"], guard=guard, event=event,
+                               block_auto=event_rule["params"]["block_auto"], gap_warning=gap_warning, gap_pct=gap,
+                               allow_gap=config["auto_allow_gap_chase"], used=auto_count(db, now),
+                               cap=config["auto_max_daily_trades"])
+        approval = gates is not None and gates["blocked_by"] is None
         status = "APPROVED" if approval else "PENDING"
         ident = db.execute("""
             INSERT INTO trade_proposals(created_ts_ms,expires_ts_ms,status,execution_origin,
@@ -261,7 +264,8 @@ def emit(db, now, item, direction, trigger, catalyst_score=0, headline=None, hig
               components={**components, "macro": macro, "catalyst": catalyst_score},
               stop_width=width, stop_width_source=width_source, indicator_breakdown=breakdown,
               suggested_risk_pct=risk_pct, regime_sizing=playbook_note,
-              learned_guard=guard and {"bucket_key": guard["bucket_key"], "action": guard["action"]})
+              learned_guard=guard and {"bucket_key": guard["bucket_key"], "action": guard["action"]},
+              **({"auto_gates": gates} if gates is not None else {}))
         if approval:
             audit(db, now, "SYSTEM", "PROPOSAL_APPROVED", "proposal", ident, "Automatic paper approval")
     return ident, status, score, gap_warning
@@ -855,9 +859,12 @@ class Radar:
                     blocked_event = guarded_event(now, event_rule, self.holidays)
             for row in approvals:
                 automatic = row["execution_origin"] == "AUTO"
-                if automatic and (blocked_event or mode["execution_mode"] != "AUTO" or row["composite_score"] < mode["auto_min_score"]
-                                  or (row["gap_warning"] and not mode["auto_allow_gap_chase"])
-                                  or auto_count(self.db, now, excluding=row["id"]) >= mode["auto_max_daily_trades"]):
+                code = requeue_code(
+                    blocked_event=blocked_event, mode=mode["execution_mode"], score=row["composite_score"],
+                    minimum=mode["auto_min_score"], gap_warning=row["gap_warning"],
+                    allow_gap=mode["auto_allow_gap_chase"], used=auto_count(self.db, now, excluding=row["id"]),
+                    cap=mode["auto_max_daily_trades"]) if automatic else None
+                if code:
                     self.db.execute("""
                         UPDATE trade_proposals SET status='PENDING',execution_origin=NULL,
                           decided_ts_ms=NULL,decision_note=?,event_risk_warning=MAX(event_risk_warning,?)
@@ -865,7 +872,8 @@ class Radar:
                     """, ("Major economic event window active" if blocked_event else "Automatic guards changed",
                           int(bool(blocked_event)), row["id"]))
                     audit(self.db, now, "SYSTEM", "PROPOSAL_REQUEUED", "proposal", row["id"],
-                          "Major economic event window active" if blocked_event else "Automatic guards changed")
+                          "Major economic event window active" if blocked_event else "Automatic guards changed",
+                          reason=code)
                 elif (not automatic and row["decided_ts_ms"] is not None and
                       now - row["decided_ts_ms"] > MAX_MANUAL_APPROVAL_AGE_MS):
                     reason = "APPROVAL_EXPIRED_STALE"
