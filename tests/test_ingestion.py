@@ -62,6 +62,7 @@ def test_migrations_are_idempotent_and_use_required_pragmas(tmp_path):
                 (18, "018_phase16a_causal_telemetry.sql"),
                 (19, "019_phase16b_self_learning.sql"),
                 (20, "020_phase17_execution_realism.sql"), (21, "021_paper_performance_baseline.sql"),
+                (22, "022_raise_auto_daily_cap.sql"),
             ]
             tables = db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall()
             assert set(tables) == {(name,) for name in (
@@ -97,10 +98,11 @@ def test_failed_migration_rolls_back(tmp_path, store):
     (tmp_path / "019_phase16b_self_learning.sql").write_text("SELECT 1;")
     (tmp_path / "020_phase17_execution_realism.sql").write_text("SELECT 1;")
     (tmp_path / "021_paper_performance_baseline.sql").write_text("SELECT 1;")
-    (tmp_path / "022_broken.sql").write_text("CREATE TABLE partial(id INT); BROKEN SQL;")
+    (tmp_path / "022_raise_auto_daily_cap.sql").write_text("SELECT 1;")
+    (tmp_path / "023_broken.sql").write_text("CREATE TABLE partial(id INT); BROKEN SQL;")
     with pytest.raises(sqlite3.OperationalError):
         migrate(store.db, tmp_path)
-    assert store.db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (21,)
+    assert store.db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (22,)
     assert store.db.execute("SELECT name FROM sqlite_schema WHERE name='partial'").fetchone() is None
 
 
