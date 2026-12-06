@@ -161,6 +161,30 @@ async def run_browser(path, kind, report):
                 else:
                     overflow = await page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
                     check("no horizontal overflow on mobile", not overflow)
+                segment = {
+                    "origin": "AUTO", "trigger": "CONFLUENCE", "asset_class": "crypto", "direction": "LONG",
+                    "count": 30, "first_open_ms": 1796000000000, "last_close_ms": 1796200000000,
+                    "metrics": {"gross_usd": 123456.78, "fees_usd": 24.56, "funding_usd": -12,
+                                "net_usd": 123420.22, "closed_trade_drawdown_usd": 3022.5,
+                                "avg_net_r": .25, "measured_r_count": 30,
+                                "avg_depth_slippage_bps": 5.2, "depth_slippage_count": 30},
+                }
+
+                async def serve_performance(route):
+                    await route.fulfill(json={"min_trades": 30, "observed": None,
+                                              "baseline": {"through_ms": 1796200000000, "segments": [segment]},
+                                              "prospective": {"segments": [segment]}})
+                await page.route("**/api/journal/performance", serve_performance)
+                await page.click("#tab-journal")
+                await page.wait_for_selector("#paper-performance-body tr:nth-child(2)")
+                coverage = await page.evaluate("""() => {
+                    const scroll = document.querySelector('#paper-performance-card .table-scroll');
+                    return { pageOverflows: document.documentElement.scrollWidth > window.innerWidth,
+                             tableScrolls: scroll.scrollWidth > scroll.clientWidth };
+                }""")
+                check(f"{width}px performance results fit the page", not coverage["pageOverflows"])
+                if width == 390:
+                    check("wide performance table scrolls inside its card on mobile", coverage["tableScrolls"])
                 await page.close()
             await browser.close()
     finally:

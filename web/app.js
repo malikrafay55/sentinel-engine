@@ -3118,7 +3118,69 @@ function applyWhatIf() {
   notify("Draft thresholds filled in Settings. Review them, then Save Engine Controls.");
 }
 
+let paperPerformanceAt = 0;
+let paperPerformanceLoading = false;
+
+function renderPaperPerformance(report) {
+  const observed = report.observed;
+  const frozen = report.baseline;
+  const prospective = report.prospective;
+  $("paper-performance-card").hidden = !(observed || frozen);
+  $("freeze-performance").disabled = !observed?.segments.length;
+  const key = row => JSON.stringify([row.origin, row.trigger, row.asset_class, row.direction]);
+  const reference = new Map(list(frozen?.segments).map(row => [key(row),row.metrics?.avg_net_r]));
+  const windows = [["Observed",observed],["Frozen baseline",frozen],["Prospective",prospective]];
+  const rows = windows.flatMap(([window, data]) => list(data?.segments).map(row => ({window, ...row})));
+  text("paper-performance-status", frozen
+    ? "Frozen " + stamp(frozen.through_ms) + ". Prospective trades opened after that time. Rates require " + report.min_trades + " trades per segment."
+    : "Recorded paper results. Rates require " + report.min_trades + " trades per segment.");
+  table("paper-performance-body", rows, row => {
+    const m = row.metrics;
+    const baselineR = reference.get(key(row));
+    const delta = row.window === "Prospective" && Number.isFinite(baselineR) && Number.isFinite(m?.avg_net_r)
+      ? number(m.avg_net_r - baselineR,2) + "R" : "—";
+    return [row.window, row.origin === "AUTO" ? "AUTO" : "Manual",
+      [ideaName(row.trigger) + " · " + ideaName(row.asset_class) + " · " + ideaName(row.direction),"performance-setup"],
+      [stamp(row.first_open_ms) + " – " + stamp(row.last_close_ms),"performance-coverage"],
+      [number(row.count,0),"num"], [usd(m?.gross_usd,true),"num"], [usd(m?.fees_usd),"num"],
+      [usd(m?.funding_usd,true),"num"], [usd(m?.net_usd,true),"num"],
+      [usd(m?.closed_trade_drawdown_usd),"num"],
+      [Number.isFinite(m?.avg_net_r) ? number(m.avg_net_r,2) + "R (" + m.measured_r_count + ")" : "—","num"],
+      [Number.isFinite(m?.avg_depth_slippage_bps)
+        ? number(m.avg_depth_slippage_bps,1) + " bps (" + m.depth_slippage_count + ")" : "—","num"],
+      [delta,"num"]];
+  }, 13, "No closed AUTO or manually approved trades in this window");
+}
+
+async function loadPaperPerformance() {
+  if (paperPerformanceLoading || Date.now() - paperPerformanceAt < 30000) return;
+  paperPerformanceLoading = true;
+  paperPerformanceAt = Date.now();
+  try {
+    const response = await fetch("/api/journal/performance", {cache:"no-store"});
+    if (!response.ok) throw Error("Performance report unavailable");
+    renderPaperPerformance(await response.json());
+  } catch (error) {
+    $("freeze-performance").disabled = true;
+    text("paper-performance-status", error.message);
+  } finally { paperPerformanceLoading = false; }
+}
+
+$("freeze-performance").onclick = async () => {
+  if (!await confirmAction("Freeze the paper baseline?", "Future comparisons use trades opened after this point.", "Freeze Baseline")) return;
+  $("freeze-performance").disabled = true;
+  try {
+    renderPaperPerformance(await post("/api/journal/performance/freeze", {}));
+    notify("Paper baseline frozen");
+  } catch (error) {
+    notify(error.message, true);
+    paperPerformanceAt = 0;
+    await loadPaperPerformance();
+  }
+};
+
 function renderJournal() {
+  loadPaperPerformance();
   renderSeasons();
   if (tradeScope === "all" && Date.now() - allTradesAt > 30000) loadAllTrades();
   const trades = journalTrades();

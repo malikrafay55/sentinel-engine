@@ -186,6 +186,7 @@ h3 { font-size:13px; font-weight:550; }
 .badge { display:inline-flex; align-items:center; gap:4px; color:var(--muted); border-radius:999px; background:#ffffff08; padding:2px 6px; font-size:10px; white-space:nowrap; }
 .well,.health,.feed-item { background:var(--elevated); border-radius:12px; }
 .table-scroll { overflow:auto; max-width:100%; }
+.performance-setup,.performance-coverage { min-width:9rem; white-space:normal; overflow-wrap:anywhere; }
 .scroll-card { max-height:395px; overflow:auto; scrollbar-color:#303039 var(--surface); }
 table { border-collapse:collapse; width:100%; text-align:left; font-size:12px; }
 th,td { padding:8px 7px; border-bottom:1px solid var(--line); white-space:nowrap; }

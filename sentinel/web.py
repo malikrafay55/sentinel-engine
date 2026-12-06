@@ -487,6 +487,10 @@ def write_control(path, action, ident, payload, *, paper_config=None, quote=None
         db.execute("PRAGMA foreign_keys=ON")
         if action == "manual":
             return submit_manual(db, utc_ms(), payload, quote, limits)
+        if action == "freeze_baseline":
+            from .performance import freeze_baseline
+
+            return freeze_baseline(db, utc_ms(), payload)
         if action == "flatten":
             return flatten_all(db, utc_ms(), payload)
         if action == "season":
@@ -1014,10 +1018,19 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
         hub.closing = True
         hub.changed.set()
 
+    async def performance_endpoint(request):
+        from .performance import performance_view
+
+        try:
+            report = await asyncio.to_thread(read_only, database, lambda db: performance_view(db, utc_ms()))
+        except sqlite3.OperationalError:
+            raise web.HTTPServiceUnavailable(reason="performance database temporarily unavailable")
+        return no_store(report)
+
     def action_handler(action, *, management=False):
         async def handle(request):
             check_loopback(request, require_origin=management or action in {"modify", "manual", "journal", "flatten",
-                                                                            "season", "simulate", "alert",
+                                                                            "season", "freeze_baseline", "simulate", "alert",
                                                                             "alert_cancel", "conditional",
                                                                             "order_cancel", "learning_run",
                                                                             "revision_activate", "revision_reject",
@@ -1119,6 +1132,8 @@ def create_app(database, static_root=ROOT, *, poll_sec=2, heartbeat_sec=10, max_
     app.router.add_post(r"/api/orders/{id:\d+}/cancel", action_handler("order_cancel"))
     app.router.add_post(r"/api/alerts/{id:\d+}/cancel", action_handler("alert_cancel"))
     app.router.add_post("/api/calibration/simulate", action_handler("simulate"))
+    app.router.add_get("/api/journal/performance", performance_endpoint)
+    app.router.add_post("/api/journal/performance/freeze", action_handler("freeze_baseline"))
     app.router.add_get("/api/journal/trades", journal_endpoint, allow_head=False)
     app.router.add_get("/api/analytics/attribution", attribution_endpoint, allow_head=False)
     app.router.add_get("/api/export/proving-ground", proving_ground_endpoint, allow_head=False)
