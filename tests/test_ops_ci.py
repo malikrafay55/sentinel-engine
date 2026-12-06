@@ -116,3 +116,20 @@ def test_ci_workflow_runs_every_required_gate():
     steps = "\n".join(step.get("run", "") + step.get("uses", "") for step in workflow["jobs"]["test"]["steps"])
     for gate in ("pip check", "pytest -q", "--check-migrations", "node --check web/app.js", "node --check web/freshness.js", "node --test tests/js/", "git ls-files"):
         assert gate in steps
+
+
+def test_ci_browser_job_covers_clean_upgrade_and_private_access():
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = "\n".join(step.get("run", "") for step in workflow["jobs"]["browser"]["steps"])
+    for gate in ("playwright install --with-deps chromium", "browser_smoke.py clean", "browser_smoke.py upgrade",
+                 "private_access_rehearsal.py"):
+        assert gate in steps
+    assert "playwright" not in (ROOT / "requirements.txt").read_text().lower()
+
+
+def test_deploy_script_rehearses_restore_and_prints_rollout_evidence():
+    text = (ROOT / "scripts" / "deploy.sh").read_text()
+    for needle in ("--backup", "gunzip -c", "Rehearsing a restore", "schema:", "web health:", "dashboard: HTTP",
+                   "rollback point:"):
+        assert needle in text
+    assert text.index("Rehearsing a restore") < text.index("Restarting services")

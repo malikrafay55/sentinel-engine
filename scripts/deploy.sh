@@ -60,7 +60,17 @@ mode_before="$(execution_mode)"
 echo "execution_mode before restart: $mode_before"
 
 step "Taking a verified online backup"
-"$PY" -m sentinel --backup
+backup_out="$("$PY" -m sentinel --backup)"
+echo "$backup_out"
+archive="${backup_out#Verified backup: }"
+[[ -f "$archive" ]] || fail "could not find the backup archive in: $backup_out"
+
+step "Rehearsing a restore from $archive"
+restore_dir="$(mktemp -d)"
+gunzip -c "$archive" > "$restore_dir/restored.db"
+"$PY" -m sentinel --check-migrations --db "$restore_dir/restored.db" \
+  || { rm -rf "$restore_dir"; fail "restore rehearsal failed; services were not restarted"; }
+rm -rf "$restore_dir"
 
 step "Restarting services"
 systemctl --user restart "${SERVICES[@]}"
@@ -75,6 +85,11 @@ done
 
 step "Deployed"
 echo "commit: $(git rev-parse HEAD)"
+schema="$("$PY" -m sentinel --check-migrations --db "$DB" | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("schema_version"))')"
+echo "schema: $schema"
+echo "web health: $(curl -fsS --max-time 5 "$HEALTH_URL")"
+echo "dashboard: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8787/)"
+echo "rollback point: commit ${before} and backup ${archive}"
 for service in "${SERVICES[@]}"; do
   echo "$service: $(systemctl --user is-active "$service") pid $(systemctl --user show -p MainPID --value "$service")"
 done

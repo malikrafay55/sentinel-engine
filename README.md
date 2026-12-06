@@ -52,6 +52,10 @@ localhost-only SSH forward to reach the desk. Static assets are served from
 `web/` alongside `/api/health`, `/api/snapshot`, and the SSE endpoint
 `/api/stream`.
 
+`docs/private-access.md` covers the SSH forward and the optional private HTTPS
+path. `docs/release-checks.md` lists what CI checks on every pull request and
+the evidence to keep during an authorised rollout.
+
 Historical diagnostics and backup run as separate commands.
 
 ```sh
