@@ -403,7 +403,7 @@ dialog p { white-space:pre-line; color:var(--muted); }
 .quality-facts { margin-top:8px; }
 .quality-facts dd small { display:block; margin:2px 0 0; }
 .readiness-table { width:100%; margin-top:6px; }
-.readiness-table td:last-child { overflow-wrap:anywhere; }
+.readiness-table td { white-space:normal; overflow-wrap:anywhere; }
 .review-cell { max-width:220px; overflow-wrap:anywhere; }
 #trade-review { width:min(480px,calc(100vw - 24px)); max-height:calc(100dvh - 24px); overflow:auto; }
 #trade-review .facts { margin:8px 0; }
