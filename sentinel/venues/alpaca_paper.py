@@ -44,7 +44,7 @@ class AlpacaPaper:
                                      status=response.status, code=payload.get("code") if isinstance(payload, dict) else None)
                 return payload, latency
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
-            raise VenueError(safe_text(f"Alpaca Paper unreachable: {type(error).__name__}")) from None
+            raise VenueError(safe_text(f"Alpaca Paper unreachable: {type(error).__name__}"), ambiguous=True) from None
 
     async def test_connection(self):
         account, _ = await self._request("GET", self.trading, "/v2/account")
@@ -83,6 +83,17 @@ class AlpacaPaper:
             "symbol": symbol, "qty": str(shares), "side": side.lower(), "type": "market", "time_in_force": "day",
             "order_class": "bracket", "client_order_id": client_order_id,
             "take_profit": {"limit_price": f"{take_profit:.2f}"}, "stop_loss": {"stop_price": f"{stop_loss:.2f}"}})
+        return self._result(order, latency)
+
+    async def find_order(self, symbol, client_order_id, *, conditional=False):
+        """Look an order up by our client id. None when the venue never received it."""
+        try:
+            order, latency = await self._request("GET", self.trading, "/v2/orders:by_client_order_id",
+                                                 params={"client_order_id": client_order_id, "nested": "true"})
+        except VenueError as error:
+            if error.status == 404:
+                return None
+            raise
         return self._result(order, latency)
 
     async def get_order(self, order_id):

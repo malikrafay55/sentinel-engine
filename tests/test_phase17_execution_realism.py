@@ -245,7 +245,7 @@ class BinanceMock:
             return web.json_response({"leverage": int(params["leverage"]), "symbol": params["symbol"]})
         if key == ("POST", "/fapi/v1/order"):
             if self.fail_orders:
-                return web.Response(status=500, text="boom")
+                return web.json_response({"code": -2019, "msg": "Margin is insufficient."}, status=400)
             cid = params["newClientOrderId"]
             if cid in self.orders:
                 return web.json_response({"code": -4116, "msg": "ClientOrderId is duplicated."}, status=400)
@@ -335,12 +335,12 @@ def test_binance_demo_mirror_lifecycle_signed_idempotent_and_drift(store):
             await mirror.sync(now + 16_000)
             assert store.db.execute("SELECT status FROM venue_orders WHERE role='CLOSE'").fetchone() == ("FILLED",)
             assert not mock.algos and abs(mock.positions["DOGEUSDT"]) < 1e-9
-            # Failures are recorded and audited, and never touch the local book.
+            # A definite refusal is recorded and audited, and never touches the local book.
             mock.fail_orders = True
             open_perp(store, radar, "XRPUSDT", now + 20_000)
             await mirror.sync(now + 21_000)
             failed = store.db.execute("SELECT status,error_text FROM venue_orders WHERE symbol='XRPUSDT'").fetchone()
-            assert failed[0] == "FAILED" and "500" in failed[1] and KEY not in failed[1]
+            assert failed[0] == "FAILED" and "-2019" in failed[1] and KEY not in failed[1]
             assert store.db.execute("SELECT status FROM paper_positions WHERE symbol='XRPUSDT'").fetchone() == ("OPEN",)
             assert store.db.execute("SELECT count(*) FROM audit_log WHERE event_type='VENUE_MIRROR_FAILED'").fetchone() == (1,)
             # Signature check: a wrong secret is refused by the venue.
@@ -357,6 +357,7 @@ class AlpacaMock:
         self.app.router.add_get("/v2/account", self.account)
         self.app.router.add_get("/v2/stocks/{symbol}/quotes/latest", self.latest)
         self.app.router.add_post("/v2/orders", self.create)
+        self.app.router.add_get("/v2/orders:by_client_order_id", self.by_client)
         self.app.router.add_get("/v2/orders/{id}", self.get)
         self.app.router.add_patch("/v2/orders/{id}", self.patch)
         self.app.router.add_delete("/v2/positions/{symbol}", self.close)
@@ -389,6 +390,13 @@ class AlpacaMock:
         self.orders[ident] = {"id": ident, "client_order_id": body["client_order_id"], "status": "accepted", "symbol": body["symbol"],
                               "qty": body["qty"], "filled_qty": "0", "filled_avg_price": None, "legs": legs, "body": body}
         return web.json_response(self.orders[ident])
+
+    async def by_client(self, request):
+        cid = request.query["client_order_id"]
+        found = next((o for o in self.orders.values() if o["client_order_id"] == cid), None)
+        if found is None:
+            return web.json_response({"message": "order not found"}, status=404)
+        return web.json_response(found)
 
     async def get(self, request):
         order = self.orders[request.match_info["id"]]
@@ -446,17 +454,22 @@ def test_alpaca_bracket_mirror_iex_quote_and_non_blocking_failures(store, monkey
                 store.db.execute("UPDATE paper_positions SET stop_loss=stop_loss+1 WHERE id=?", (pid,))
             await mirror.sync(now + 10_000)
             assert mock.patches and mock.patches[-1][0] == "ord-1-sl" and "stop_price" in mock.patches[-1][1]
-            # A 500 or a timeout is recorded without touching the local book.
+            # A 500 or a timeout leaves the outcome unknown; the local book is untouched.
             mock.fail = True
             pid2 = open_stock(store, radar, "INTC", now + 20_000)
             await mirror.sync(now + 20_100)
-            assert store.db.execute("SELECT status FROM venue_orders WHERE position_id=? AND role='ENTRY'", (pid2,)).fetchone() == ("FAILED",)
-            mock.fail, mock.slow = False, True
+            row = store.db.execute("SELECT status,error_text FROM venue_orders WHERE position_id=? AND role='ENTRY'", (pid2,)).fetchone()
+            assert row[0] == "SUBMITTED" and row[1].startswith("Outcome unknown") and "500" in row[1]
+            mock.fail = False
+            await mirror.sync(now + 20_200)  # the venue never received it: a definite failure, safe to leave
+            assert store.db.execute("SELECT status,error_text FROM venue_orders WHERE position_id=? AND role='ENTRY'",
+                                    (pid2,)).fetchone() == ("FAILED", "Not received by the venue")
+            mock.slow = True
             monkeypatch.setattr(alpaca_module, "VENUE_TIMEOUT", aiohttp.ClientTimeout(total=.2))
             pid3 = open_stock(store, radar, "MU", now + 30_000)
             await mirror.sync(now + 30_100)
             row = store.db.execute("SELECT status,error_text FROM venue_orders WHERE position_id=? AND role='ENTRY'", (pid3,)).fetchone()
-            assert row[0] == "FAILED" and "unreachable" in row[1]
+            assert row[0] == "SUBMITTED" and "unreachable" in row[1]
             assert store.db.execute("SELECT count(*) FROM paper_positions WHERE status='OPEN'").fetchone() == (3,)
     asyncio.run(scenario())
 
