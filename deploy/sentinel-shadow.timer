@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly offline paper comparison
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=sentinel-shadow.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Offline forward comparison for paused paper signals
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sentinel-engine
+ExecStart=%h/sentinel-engine/.venv/bin/python -B scripts/forward_shadow.py data/sentinel.db %h/.local/state/sentinel-shadow
+UMask=0077
+Nice=15
+NoNewPrivileges=yes
+MemoryMax=256M
+TimeoutStartSec=120
