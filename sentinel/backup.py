@@ -14,6 +14,7 @@ from .storage import require_disk
 DISK_FLOOR = 5 * 1024**3
 CHUNK = 256 * 1024
 KEEP = 7
+COPY_TIMEOUT = 300
 ARCHIVE = re.compile(r"sentinel-\d{8}-\d{6}\.db\.gz")
 
 
@@ -46,14 +47,19 @@ def backup(source, directory, now=None):
         with TemporaryDirectory(dir=directory, prefix=".sentinel-backup-") as temporary:
             temp = Path(temporary)
             raw, compressed, unpacked = (temp / part for part in ("raw.db", "snapshot.gz", "verify.db"))
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + COPY_TIMEOUT
 
             def progress(status, remaining, total):
                 require_disk(directory, DISK_FLOOR + 2 * 1024**2)
                 if time.monotonic() > deadline:
-                    raise TimeoutError("online backup exceeded 90 seconds")
+                    raise TimeoutError(f"online backup exceeded {COPY_TIMEOUT} seconds")
 
             with readonly(source) as src, closing(sqlite3.connect(raw)) as dst:
+                # Pin one WAL snapshot across incremental copy steps. Otherwise
+                # concurrent commits can repeatedly restart a large copy.
+                if src.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                    src.execute("BEGIN")
+                    src.execute("SELECT count(*) FROM sqlite_schema").fetchone()
                 src.backup(dst, pages=128, progress=progress, sleep=0.1)
                 dst.execute("PRAGMA journal_mode=DELETE")
             with raw.open("rb") as src, gzip.open(compressed, "wb", compresslevel=6) as dst:

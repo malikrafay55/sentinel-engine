@@ -8,4 +8,4 @@ ExecStart=%h/sentinel-engine/.venv/bin/python -m sentinel --backup
 UMask=0077
 NoNewPrivileges=yes
 Nice=10
-TimeoutStartSec=150
+TimeoutStartSec=600
