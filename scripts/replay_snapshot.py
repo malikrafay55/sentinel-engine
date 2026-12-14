@@ -6,10 +6,11 @@ from contextlib import closing
 from pathlib import Path
 
 
-def extract(db, first, last):
+def extract(db, first, last, *, paths=True):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
-    db.execute("BEGIN")
+    if not db.in_transaction:
+        db.execute("BEGIN")
 
     def rows(sql, *args):
         return [dict(row) for row in db.execute(sql, args)]
@@ -34,6 +35,7 @@ def extract(db, first, last):
         o.hypothetical_outcome AS outcome,o.resolved_ts_ms AS finish,
         o.eval_24h_pct AS expiry_pct,o.eval_24h_ts_ms AS expiry_ts,
         json_extract(a.details_json,'$.mode') AS mode,
+        json_extract(a.details_json,'$.components') AS components,
         json_extract(a.details_json,'$.learned_guard') AS guard
         FROM trade_proposals p LEFT JOIN proposal_outcomes o ON o.proposal_id=p.id
         LEFT JOIN audit_log a ON a.event_type='PROPOSAL_CREATED' AND a.entity_id=CAST(p.id AS TEXT)
@@ -43,7 +45,7 @@ def extract(db, first, last):
             p["mode"] != "PAUSED" for p in proposals):
         raise ValueError("Expected a contiguous paused proposal window")
     for t in trades:
-        if t["finish"] and t["origin"] == "AUTO":
+        if paths and t["finish"] and t["origin"] == "AUTO":
             side = "bid" if t["direction"] == "LONG" else "ask"
             t["path"] = [list(r) for r in db.execute(f"""
                 SELECT received_ts_ms,{side} FROM crypto_quotes
